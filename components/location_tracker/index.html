@@ -1,0 +1,37 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}body{margin:0;padding:8px 2px;background:transparent;color:#172526;font:14px system-ui,sans-serif}
+.card{border:1px solid #dce7df;border-radius:14px;padding:14px;background:#fff}.row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.name{font-weight:700;font-size:15px}.status{color:#647675;margin-top:5px;font-size:13px;line-height:1.45}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:7px;background:#9aa8a6}.dot.on{background:#1a9a71;box-shadow:0 0 0 4px #e5f4ed}
+button{appearance:none;border:0;border-radius:10px;padding:10px 14px;color:white;background:#146d68;font-weight:700;cursor:pointer}
+button.stop{color:#8d3028;background:#f9e9e5}.note{margin:10px 0 0;color:#697a78;font-size:12px}
+</style></head><body>
+<div class="card"><div class="row"><div><div class="name" id="name">Location session</div><div class="status" id="status"><span class="dot"></span>Not sharing</div></div><button id="toggle" type="button">Start sharing</button></div>
+<p class="note" id="note">Location collection starts only after the employee opts in and taps Start sharing.</p></div>
+<script>
+(function(){
+ const prefix="decmobile-v1-",cfg={employee_id:"",employee_name:"Employee",ack_seq:0};
+ let loaded="",clientId="",seq=0,queue=[],sessionId=null,sharing=false,heartbeat=null,sampling=null,lastFix=null,lastMovingAt=Date.now(),highAccuracyMode=false;
+ const nameEl=document.getElementById("name"),statusEl=document.getElementById("status"),noteEl=document.getElementById("note"),button=document.getElementById("toggle");
+ function post(type,data){window.parent.postMessage(Object.assign({isStreamlitMessage:true,type:type},data||{}),"*")}
+ function store(){if(cfg.employee_id)localStorage.setItem(prefix+cfg.employee_id,JSON.stringify({clientId:clientId,seq:seq,queue:queue,sessionId:sessionId}))}
+ function enqueue(type,extra){seq+=1;queue.push(Object.assign({seq:seq,type:type,session_id:sessionId,recorded_at:new Date().toISOString()},extra||{}));queue=queue.slice(-3000);store()}
+ function setStatus(text,on){statusEl.innerHTML='<span class="dot '+(on?'on':'')+'"></span>'+text;button.textContent=sharing?'Stop sharing':'Start sharing';button.classList.toggle("stop",sharing)}
+ function send(){if(!cfg.employee_id||!clientId)return;queue=queue.filter(e=>Number(e.seq)>Number(cfg.ack_seq||0));store();post("streamlit:setComponentValue",{value:{employee_id:cfg.employee_id,client_id:clientId,online:navigator.onLine,sharing:sharing,session_id:sessionId,observed_at:new Date().toISOString(),events:queue.slice(0,100)}})}
+ function load(){if(loaded===cfg.employee_id){queue=queue.filter(e=>Number(e.seq)>Number(cfg.ack_seq||0));store();return}loaded=cfg.employee_id;let saved={};try{saved=JSON.parse(localStorage.getItem(prefix+cfg.employee_id)||"{}")}catch(_){}clientId=saved.clientId||crypto.randomUUID();seq=Number(saved.seq||0);queue=Array.isArray(saved.queue)?saved.queue:[];sessionId=saved.sessionId||null;queue=queue.filter(e=>Number(e.seq)>Number(cfg.ack_seq||0));store()}
+ function metres(a,b){const r=Math.PI/180,la=a.latitude*r,lb=b.latitude*r,dl=(b.latitude-a.latitude)*r,do_=(b.longitude-a.longitude)*r;const h=Math.sin(dl/2)**2+Math.cos(la)*Math.cos(lb)*Math.sin(do_/2)**2;return 6371000*2*Math.atan2(Math.sqrt(h),Math.sqrt(1-h))}
+ function requestFix(){if(!sharing)return;const high=highAccuracyMode; navigator.geolocation.getCurrentPosition(function(pos){const c=pos.coords,fix={latitude:c.latitude,longitude:c.longitude,accuracy_m:c.accuracy,recorded_at:new Date(pos.timestamp).toISOString()};const nowMs=Date.now();
+   if(lastFix){const elapsed=Math.max(1,(nowMs-lastFix.time)/1000),distance=metres(lastFix,fix),threshold=Math.max(12,Math.min(Number(c.accuracy||0)*0.4,30));const speed=distance/elapsed*3.6;if(speed>=2&&distance>=threshold){lastMovingAt=nowMs;highAccuracyMode=true}else if(nowMs-lastMovingAt>120000){highAccuracyMode=false}}
+   if(Number(c.accuracy||0)>150)highAccuracyMode=false;lastFix=Object.assign(fix,{time:nowMs});enqueue("location",Object.assign({session_id:sessionId},fix));
+   setStatus((navigator.onLine?"Sharing · online":"Offline · queueing locally")+" · "+(high?"high accuracy":"low power"),true);send()
+ },function(err){const messages={1:"Location permission denied",2:"Location unavailable",3:"Location request timed out"};setStatus(messages[err.code]||"Location unavailable",true);noteEl.textContent="Check browser location permission and the phone's location services.";send()},{enableHighAccuracy:high,maximumAge:high?0:5000,timeout:15000})}
+ function start(){if(!navigator.geolocation){setStatus("Location is not supported",false);return}if(!window.isSecureContext){setStatus("Secure connection required",false);noteEl.textContent="Location needs HTTPS, except on localhost.";return}if(!sessionId){sessionId=crypto.randomUUID();enqueue("session_start",{session_id:sessionId})}sharing=true;lastMovingAt=Date.now();setStatus("Requesting location permission…",true);noteEl.textContent="Location is sampled about every five seconds while this page stays open. Low-power browser location is requested while stationary; high accuracy is requested after movement.";requestFix();sampling=setInterval(requestFix,5000);heartbeat=setInterval(send,15000);send()}
+ function stop(){if(sampling)clearInterval(sampling);sampling=null;if(heartbeat)clearInterval(heartbeat);heartbeat=null;sharing=false;enqueue("session_stop",Object.assign({session_id:sessionId},lastFix||{}));sessionId=null;store();setStatus(navigator.onLine?"Session stopped":"Stopped · waiting to sync",false);send()}
+ button.addEventListener("click",()=>sharing?stop():start());
+ window.addEventListener("offline",()=>{enqueue("network",{state:"offline"});setStatus(sharing?"Offline · queueing locations on this device":"Offline",sharing);send()});
+ window.addEventListener("online",()=>{enqueue("network",{state:"online"});setStatus(sharing?"Reconnected · syncing saved locations":"Online · sharing paused",sharing);send()});
+ window.addEventListener("message",event=>{const data=event.data;if(!data||data.type!=="streamlit:render"||!data.args)return;Object.assign(cfg,data.args);nameEl.textContent=(cfg.employee_name||"Employee")+" · location session";load();setStatus(sharing?"Sharing · online":(navigator.onLine?"Not sharing":"Offline · sharing paused"),sharing);post("streamlit:setFrameHeight",{height:118});send()});
+ post("streamlit:componentReady",{apiVersion:1})
+})();
+</script></body></html>

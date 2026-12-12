@@ -1,0 +1,57 @@
+# DecMobile field-service tracker
+
+Streamlit app for **five consent-based employee location sessions** with a manager dashboard, live status, route history, stop duration, offline intervals, street/satellite maps, and CSV export. It uses real positions provided by each employee's phone browser. It does not generate simulated trips.
+
+## Compare with the previous apps
+
+- `demo1/smart_travel_tracker`: rich analytics and adaptive tracking examples, but its routes and readings are explicitly synthetic. Useful as a feature reference, not a source of real employee location data.
+- `demo1/app2.py`: working opt-in employee sharing with manager/employee accounts, SQLite event storage, device-side offline queue, sessions, stay estimates, and access audit. DecMobile builds on this real-location design and adds a five-second sampling target, employee and date filters, status-colored markers, a satellite layer, point exports, and editable staff display names.
+- Previous prototypes' core phone limitation remains: browsers may pause geolocation when locked or backgrounded. For dependable background service and direct control over GPS/cell positioning, use a native Android/iOS app.
+
+## Setup
+
+Use Python 3.11 or later. From this folder:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+py -m pip install -r requirements.txt
+```
+
+Create one manager account and five employee accounts. Generate a password hash for each account:
+
+```powershell
+py create_auth_user.py
+```
+
+For the manager, enter role `manager` and leave Employee ID blank. For the employee accounts use role `employee` and IDs `E01` through `E05`. Add each printed stanza to `decmobile/.streamlit/secrets.toml`; create the `.streamlit` directory first. Add `display_name = "Employee's Name"` within each employee stanza. Keep this secrets file private.
+
+Start the server:
+
+```powershell
+streamlit run app.py
+```
+
+The SQLite database is created at `data/decmobile.sqlite3`. The manager can also change display names from the dashboard. Give each employee their own account and phone link. The manager URL and employee URLs point to the same app; their account role opens the correct view.
+
+## Employee workflow
+
+1. Employee signs into their assigned account on their phone over HTTPS.
+2. They review the consent statement, opt in, tap **Start sharing**, and grant location permission.
+3. While the page stays open, the phone browser requests a location fix about every five seconds and reports it to the server.
+4. Employee taps **Stop sharing** to end the session. The manager sees current state, route trail, recorded times, estimated stays, offline intervals, and downloadable history.
+
+Use HTTPS for phone access. Browser location APIs are blocked on ordinary HTTP connections except localhost. Location collection begins only when the employee opts in and starts sharing.
+
+## Movement and network rules
+
+- Green markers mean movement detected; orange means stationary at the current sampling resolution; red means no recent connection; gray means sharing is paused.
+- Movement speed is estimated from consecutive coordinates because browser geolocation does not reliably provide speed on every phone. GPS drift can misclassify small movements.
+- The app asks the browser for low-power location while stationary and higher accuracy after movement. Browser APIs do not expose a reliable satellite signal metric or guarantee a switch to cell-tower positioning. This is a best-effort request to the phone's location provider, not direct hardware control.
+- Offline location events are queued in the phone browser and synced when connectivity returns. The manager shows device network events when available; without one, a missing server heartbeat marks offline after 30 seconds and is labeled an estimate.
+- Time at a location is estimated from reported points within 140 metres and a 10-minute gap. It does not prove that a person stayed there during missing samples.
+- Map layers use OpenStreetMap street tiles and Esri satellite imagery. The map popup and status table link to Google Maps for a coordinate. Map tiles need internet access.
+
+## Data and privacy
+
+Location and account audit events are stored in local SQLite. Configure employee notice and consent, authorized access, retention/deletion, secure backups, HTTPS, and a protected deployment before operational use. The starter app has authentication and role separation but is not a complete production security review. Do not expose the Streamlit server directly to the public internet.

@@ -1,0 +1,4 @@
+streamlit==1.54.0
+pandas>=2.2,<4
+folium>=0.17,<1
+streamlit-folium>=0.24,<1

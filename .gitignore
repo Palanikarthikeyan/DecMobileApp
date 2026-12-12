@@ -1,0 +1,6 @@
+data/
+.streamlit/secrets.toml
+.venv/
+__pycache__/
+*.py[cod]
+tracking_data.json
