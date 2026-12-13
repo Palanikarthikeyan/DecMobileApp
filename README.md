@@ -4,6 +4,8 @@ Streamlit app for **five consent-based employee location sessions** with a manag
 
 Employees do not need customer coordinates entered in advance. They may type a customer or service-location name and press **REACHED**; the app saves their latest fresh GPS fix as the visit endpoint and creates the corresponding customer location record automatically. If the name is blank, the app labels the endpoint with the employee and arrival time. The manager sees the endpoint marker on the map and its coordinates, time, and GPS accuracy in the report, then can confirm or reject the arrival. Existing manager-entered customer geofences remain optional and can also record automatic arrivals. The manager review status, reviewer, and time are retained in the report and CSV.
 
+Managers can clear test arrival records from the **Clear test REACHED data** section below the customer arrival report. This removes arrival records and employee-created endpoint points while preserving GPS travel history, employee accounts, and manager-registered customer sites. The manager must type the confirmation phrase before the delete button is enabled.
+
 ## Compare with the previous apps
 
 - `demo1/smart_travel_tracker`: rich analytics and adaptive tracking examples, but its routes and readings are explicitly synthetic. Useful as a feature reference, not a source of real employee location data.

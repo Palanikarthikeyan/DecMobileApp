@@ -162,6 +162,18 @@ def get_customer_visits(employee_ids=None,since=None,until=None,reported_since=N
     with conn() as db:return [dict(row) for row in db.execute(sql,args).fetchall()]
 
 
+def clear_reached_data():
+    """Clear customer arrival records and their employee-created endpoint rows."""
+    with conn() as db:
+        generated=db.execute("""SELECT DISTINCT c.customer_id FROM customers c JOIN customer_visits v USING(customer_id)
+          WHERE v.arrival_source='employee_button' AND c.is_active=0""").fetchall()
+        deleted=db.execute("SELECT COUNT(*) n FROM customer_visits").fetchone()["n"]
+        db.execute("DELETE FROM customer_visits")
+        for row in generated:
+            db.execute("DELETE FROM customers WHERE customer_id=? AND is_active=0",(row["customer_id"],))
+    return int(deleted),len(generated)
+
+
 def employee_reached(eid,employee_name,customer_name):
     """Save the employee's current location as a new customer visit endpoint."""
     t=now()
@@ -508,6 +520,14 @@ def manager():
     visits=get_customer_visits(selected,since=cutoff,until=end,limit=1000)
     draw_map(points,map_team,style,active_customers,visits)
     st.subheader("Customer arrival report")
+    with st.expander("Clear test REACHED data"):
+        st.warning("This removes all customer arrival records and employee-created endpoint points from every employee. GPS travel history, employee accounts, and manager-registered customer sites are kept.")
+        clear_phrase=st.text_input('Type "CLEAR REACHED DATA" to enable the delete button',key="clear_reached_phrase")
+        if st.button("Delete all REACHED data",type="primary",disabled=clear_phrase!="CLEAR REACHED DATA",key="delete_reached_data"):
+            visits_deleted,endpoints_deleted=clear_reached_data()
+            st.session_state.pop("clear_reached_phrase",None)
+            st.success(f"Cleared {visits_deleted} REACHED record(s) and {endpoints_deleted} generated endpoint point(s).")
+            st.rerun()
     if visits:
         pending_visits=[visit for visit in visits if visit["confirmation_status"]=="pending"]
         if pending_visits:
