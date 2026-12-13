@@ -1,5 +1,7 @@
 from __future__ import annotations
 import math, sqlite3
+import html
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -29,7 +31,9 @@ div[data-testid="stMetric"]{background:white;border:1px solid #e5ebe7;padding:1r
 
 def conn():
     DB.parent.mkdir(parents=True,exist_ok=True)
-    db=sqlite3.connect(DB,timeout=10); db.row_factory=sqlite3.Row; return db
+    db=sqlite3.connect(DB,timeout=10); db.row_factory=sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
+    return db
 def now(): return datetime.now(timezone.utc)
 def iso(t): return t.astimezone(timezone.utc).isoformat()
 def dt(s):
@@ -56,6 +60,20 @@ def init_db():
           returned_at TEXT,source TEXT NOT NULL)""")
         d.execute("""CREATE TABLE IF NOT EXISTS access_audit(audit_id INTEGER PRIMARY KEY,username TEXT NOT NULL,
           action TEXT NOT NULL,recorded_at TEXT NOT NULL)""")
+        d.execute("""CREATE TABLE IF NOT EXISTS customers(
+          customer_id TEXT PRIMARY KEY,customer_name TEXT NOT NULL,
+          latitude REAL NOT NULL CHECK(latitude BETWEEN -90 AND 90),
+          longitude REAL NOT NULL CHECK(longitude BETWEEN -180 AND 180),
+          radius_m REAL NOT NULL DEFAULT 100 CHECK(radius_m BETWEEN 25 AND 5000),
+          is_active INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)""")
+        d.execute("""CREATE TABLE IF NOT EXISTS customer_visits(
+          visit_id TEXT PRIMARY KEY,employee_id TEXT NOT NULL REFERENCES employees(employee_id),
+          customer_id TEXT NOT NULL REFERENCES customers(customer_id),session_id TEXT,
+          source_event_key TEXT NOT NULL,reached_at TEXT NOT NULL,
+          latitude REAL NOT NULL,longitude REAL NOT NULL,accuracy_m REAL NOT NULL,distance_m REAL NOT NULL,
+          received_at TEXT NOT NULL,departed_at TEXT)""")
+        d.execute("CREATE INDEX IF NOT EXISTS idx_customer_visits_reached ON customer_visits(reached_at DESC)")
+        d.execute("CREATE INDEX IF NOT EXISTS idx_customer_visits_active ON customer_visits(employee_id,customer_id,departed_at)")
         d.executemany("INSERT OR IGNORE INTO employees VALUES (?,?)",TEAM)
         d.executemany("INSERT OR IGNORE INTO presence(employee_id) VALUES (?)",[(e,) for e,_ in TEAM])
 
@@ -86,6 +104,54 @@ def reconcile():
             if seen and t-seen>STALE and r["sharing"]:
                 key=f"stale:{r['employee_id']}:{r['client_id']}:{r['last_seen']}"
                 open_offline(d,r["employee_id"],None,iso(seen+STALE),key,"stale check-in estimate")
+
+
+def record_customer_arrivals(db,eid,session_id,event_key,lat,lon,accuracy,recorded_at):
+    """Create one REACHED visit on geofence entry; close it after a confirmed exit."""
+    if lat is None or lon is None or accuracy is None or accuracy > 150:
+        return
+    customers=db.execute("SELECT * FROM customers WHERE is_active=1").fetchall()
+    for customer in customers:
+        distance_m=dist((lat,lon),(customer["latitude"],customer["longitude"]))
+        open_visit=db.execute("""SELECT visit_id FROM customer_visits
+          WHERE employee_id=? AND customer_id=? AND departed_at IS NULL
+          ORDER BY reached_at DESC LIMIT 1""",(eid,customer["customer_id"])).fetchone()
+        radius=float(customer["radius_m"])
+        if open_visit:
+            exit_radius=radius+max(25.0,min(float(accuracy),50.0))
+            if distance_m>exit_radius:
+                db.execute("UPDATE customer_visits SET departed_at=? WHERE visit_id=? AND departed_at IS NULL",
+                           (iso(recorded_at),open_visit["visit_id"]))
+        elif distance_m<=radius and accuracy<=max(50.0,min(150.0,radius)):
+            db.execute("""INSERT INTO customer_visits
+              (visit_id,employee_id,customer_id,session_id,source_event_key,reached_at,
+               latitude,longitude,accuracy_m,distance_m,received_at)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+              (str(uuid.uuid4()),eid,customer["customer_id"],session_id,event_key,iso(recorded_at),
+               lat,lon,accuracy,distance_m,iso(now())))
+
+
+def get_customers(active_only=False):
+    sql="SELECT * FROM customers"
+    if active_only:sql+=" WHERE is_active=1"
+    sql+=" ORDER BY customer_name COLLATE NOCASE"
+    with conn() as db:return [dict(row) for row in db.execute(sql).fetchall()]
+
+
+def get_customer_visits(employee_ids=None,since=None,until=None,reported_since=None,limit=500):
+    if employee_ids is not None and not employee_ids:return []
+    sql="""SELECT v.*,e.name AS employee_name,c.customer_name,c.latitude AS customer_latitude,
+      c.longitude AS customer_longitude,c.radius_m FROM customer_visits v
+      JOIN employees e USING(employee_id) JOIN customers c USING(customer_id) WHERE 1=1"""
+    args=[]
+    if employee_ids is not None:
+        sql+=f" AND v.employee_id IN ({','.join('?' for _ in employee_ids)})"
+        args.extend(employee_ids)
+    if since:sql+=" AND v.reached_at>=?";args.append(iso(since))
+    if until:sql+=" AND v.reached_at<?";args.append(iso(until))
+    if reported_since:sql+=" AND v.received_at>=?";args.append(iso(reported_since))
+    sql+=" ORDER BY v.reached_at DESC LIMIT ?";args.append(int(limit))
+    with conn() as db:return [dict(row) for row in db.execute(sql,args).fetchall()]
 
 
 def save_update(eid,payload):
@@ -125,6 +191,8 @@ def save_update(eid,payload):
               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
               (eid,cid,seq,typ,sid,lat,lon,acc,state,iso(recorded),iso(received)))
             if cur.rowcount==0:continue
+            if typ=="location" and lat is not None and lon is not None:
+                record_customer_arrivals(d,eid,sid,f"{cid}:{seq}",lat,lon,acc,recorded)
             if typ=="session_start" and sid:
                 d.execute("""INSERT OR IGNORE INTO tracking_sessions(session_id,employee_id,client_id,started_at,start_latitude,start_longitude)
                   VALUES(?,?,?,?,?,?)""",(sid,eid,cid,iso(recorded),lat,lon))
@@ -239,14 +307,17 @@ def stay_rows(points,team):
               "Time at area":duration(max(0,(end-first["_dt"]).total_seconds())),"Points":len(v),"Session":sid[:8],"_sort":last["_dt"]})
     return sorted(rows,key=lambda x:x["_sort"],reverse=True)
 
-def draw_map(points, team, style="Street"):
-    if not points and not any(x["latitude"] is not None for x in team):
-        st.info("No real location reports yet. Employees must sign in and start a sharing session on their phones.");return
+def draw_map(points, team, style="Street", customers=None):
+    customers=customers or []
+    if not points and not any(x["latitude"] is not None for x in team) and not customers:
+        st.info("No locations yet. Register customer sites or have employees start a sharing session on their phones.");return
     import folium
     from streamlit_folium import st_folium
     latest={x["employee_id"]:x for x in team if x["latitude"] is not None}
     centers=[[x["latitude"],x["longitude"]] for x in latest.values()]
     if not centers and points:centers=[[points[-1]["latitude"],points[-1]["longitude"]]]
+    centers.extend([[x["latitude"],x["longitude"]] for x in customers])
+    if not centers:centers=[[points[-1]["latitude"],points[-1]["longitude"]]]
     if style=="Satellite imagery":
         fmap=folium.Map(location=centers[0],zoom_start=12,tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",attr="Tiles © Esri",control_scale=True)
     else:
@@ -262,6 +333,14 @@ def draw_map(points, team, style="Street"):
             coords=[[v["latitude"],v["longitude"]] for v in items[::stride]]
             if coords[-1]!=[items[-1]["latitude"],items[-1]["longitude"]]:coords.append([items[-1]["latitude"],items[-1]["longitude"]])
             folium.PolyLine(coords,color=palette.get(eid,"#3b7180"),weight=4,opacity=.8,tooltip=f"{items[0]['name']} · route {sid[:8]}").add_to(fmap)
+    for customer in customers:
+        lat,lon=float(customer["latitude"]),float(customer["longitude"])
+        name=html.escape(str(customer["customer_name"]))
+        radius=float(customer["radius_m"])
+        folium.Circle([lat,lon],radius=radius,color="#2563eb",weight=2,fill=True,fill_color="#3b82f6",fill_opacity=.12,tooltip=f"{name} · {radius:.0f} m arrival zone").add_to(fmap)
+        popup=(f"<b>Customer: {name}</b><br>Arrival radius: {radius:.0f} m<br>"
+               f"{lat:.6f}, {lon:.6f}<br><a target='_blank' href='https://www.google.com/maps?q={lat},{lon}'>Open customer in Google Maps</a>")
+        folium.Marker([lat,lon],tooltip=f"Customer · {name}",popup=folium.Popup(popup,max_width=300),icon=folium.Icon(color="blue",icon="info-sign")).add_to(fmap)
     for eid,x in latest.items():
         color=x["state_color"]
         lat,lon=x["latitude"],x["longitude"]
@@ -276,11 +355,67 @@ def draw_map(points, team, style="Street"):
     st.caption("Route colors identify employees; marker colors show status: green moving · orange stationary · red offline · gray sharing paused.")
 
 
+def customer_admin():
+    with st.expander("Register and manage customer locations"):
+        add_tab,manage_tab=st.tabs(["Add a customer","Manage customers"])
+        with add_tab:
+            st.caption("Enter the customer's actual map coordinates. New entries start with a 100 m arrival radius, which you can adjust.")
+            with st.form("add_customer_location"):
+                customer_name=st.text_input("Customer name",max_chars=120)
+                col_lat,col_lon=st.columns(2)
+                latitude=col_lat.number_input("Customer latitude",min_value=-90.0,max_value=90.0,value=0.0,format="%.6f")
+                longitude=col_lon.number_input("Customer longitude",min_value=-180.0,max_value=180.0,value=0.0,format="%.6f")
+                radius_m=st.number_input("Arrival radius (metres)",min_value=25.0,max_value=5000.0,value=100.0,step=25.0)
+                add_customer=st.form_submit_button("Save customer location")
+            if add_customer:
+                if not customer_name.strip():
+                    st.error("Enter a customer name.")
+                else:
+                    timestamp=iso(now())
+                    with conn() as db:
+                        db.execute("""INSERT INTO customers
+                          (customer_id,customer_name,latitude,longitude,radius_m,is_active,created_at,updated_at)
+                          VALUES(?,?,?,?,?,1,?,?)""",
+                          (str(uuid.uuid4()),customer_name.strip(),latitude,longitude,radius_m,timestamp,timestamp))
+                    st.rerun()
+        with manage_tab:
+            customers=get_customers()
+            if not customers:
+                st.caption("No customers registered yet.")
+            else:
+                customer_ids=[x["customer_id"] for x in customers]
+                customer_id=st.selectbox("Customer to edit",customer_ids,format_func=lambda key:next((x["customer_name"] for x in customers if x["customer_id"]==key),key))
+                customer=next(x for x in customers if x["customer_id"]==customer_id)
+                with st.form("edit_customer_location"):
+                    edit_name=st.text_input("Customer name",value=customer["customer_name"],max_chars=120)
+                    c1,c2=st.columns(2)
+                    edit_lat=c1.number_input("Customer latitude",min_value=-90.0,max_value=90.0,value=float(customer["latitude"]),format="%.6f")
+                    edit_lon=c2.number_input("Customer longitude",min_value=-180.0,max_value=180.0,value=float(customer["longitude"]),format="%.6f")
+                    edit_radius=st.number_input("Arrival radius (metres)",min_value=25.0,max_value=5000.0,value=float(customer["radius_m"]),step=25.0)
+                    edit_active=st.checkbox("Monitor this customer",value=bool(customer["is_active"]))
+                    save_customer=st.form_submit_button("Update customer")
+                if save_customer:
+                    if not edit_name.strip():
+                        st.error("Customer name cannot be empty.")
+                    else:
+                        with conn() as db:
+                            db.execute("""UPDATE customers SET customer_name=?,latitude=?,longitude=?,radius_m=?,
+                              is_active=?,updated_at=? WHERE customer_id=?""",
+                              (edit_name.strip(),edit_lat,edit_lon,edit_radius,int(edit_active),iso(now()),customer_id))
+                        st.rerun()
+                rows=[{"Customer":x["customer_name"],"Latitude":x["latitude"],"Longitude":x["longitude"],"Arrival radius (m)":x["radius_m"],"Monitoring":"Active" if x["is_active"] else "Paused"} for x in customers]
+                st.caption("Registered customer sites, coordinates, arrival radii, and monitoring state.")
+                st.dataframe(rows,hide_index=True)
+
+
 def manager():
     reconcile();team=team_data()
     st.markdown('<div class="hero"><span class="eyebrow">FIELD SERVICE · LIVE TEAM VIEW</span><h2>Employee locations and travel history</h2><span class="subtle">Only consented sharing sessions create location reports. Latest status refreshes every five seconds.</span></div>',unsafe_allow_html=True)
-    with conn() as d:count=d.execute("SELECT COUNT(*) n FROM tracking_events WHERE event_type='location'").fetchone()["n"]
-    a,b,c,d=st.columns(4);a.metric("Employees",len(team));b.metric("Sharing now",f"{sum(x['sharing_now'] for x in team)} / {len(team)}");c.metric("Moving",sum(x["travel_state"]=="Moving" for x in team));d.metric("Recorded points",f"{count:,}")
+    with conn() as d:
+        count=d.execute("SELECT COUNT(*) n FROM tracking_events WHERE event_type='location'").fetchone()["n"]
+        active_customer_count=d.execute("SELECT COUNT(*) n FROM customers WHERE is_active=1").fetchone()["n"]
+        arrivals_24h=d.execute("SELECT COUNT(*) n FROM customer_visits WHERE reached_at>=?",(iso(now()-timedelta(hours=24)),)).fetchone()["n"]
+    a,b,c,d,e=st.columns(5);a.metric("Employees",len(team));b.metric("Sharing now",f"{sum(x['sharing_now'] for x in team)} / {len(team)}");c.metric("Moving",sum(x["travel_state"]=="Moving" for x in team));d.metric("Customers monitored",active_customer_count);e.metric("REACHED · 24h",arrivals_24h)
     with st.expander("Set your employee names"):
         choices=[x["employee_id"] for x in team]
         with st.form("rename_employee"):
@@ -293,9 +428,10 @@ def manager():
             global TEAM
             TEAM=[(key,new_name.strip() if key==eid else name) for key,name in TEAM]
             st.rerun()
+    customer_admin()
     selected=st.multiselect("Employees on map and history",[x["employee_id"] for x in team],default=[x["employee_id"] for x in team],format_func=lambda k:next((x["name"] for x in team if x["employee_id"]==k),k))
     period=st.selectbox("Travel history range",["Last 24 hours","Last 7 days","Choose dates","All recorded history"])
-    cutoff=None
+    cutoff=None;end=now()+timedelta(seconds=1)
     if period=="Last 24 hours":cutoff=now()-timedelta(hours=24)
     elif period=="Last 7 days":cutoff=now()-timedelta(days=7)
     elif period=="Choose dates":
@@ -310,12 +446,38 @@ def manager():
     points=get_points(cutoff)
     if period=="Choose dates" and isinstance(span,tuple) and len(span)==2:points=[x for x in points if (dt(x["recorded_at"]) or now())<end]
     points=[x for x in points if x["employee_id"] in selected]
+    active_customers=get_customers(active_only=True)
+    recent_arrivals=get_customer_visits(selected,reported_since=now()-timedelta(minutes=15),limit=20)
+    if recent_arrivals:
+        latest_arrival=recent_arrivals[0]
+        arrived=dt(latest_arrival["reached_at"])
+        arrived_text=arrived.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if arrived else latest_arrival["reached_at"]
+        st.success(f"REACHED · {latest_arrival['employee_name']} reached {latest_arrival['customer_name']} at {arrived_text} (GPS accuracy ±{latest_arrival['accuracy_m']:.0f} m).")
+    else:
+        st.caption("No customer arrival recorded in the last 15 minutes.")
     st.subheader("Team map")
     route_legend='<div class="legend">'+"".join(f'<span class="legend-item"><i class="legend-dot" style="background:#{COLORS.get(e,(84,120,112))[0]:02x}{COLORS.get(e,(84,120,112))[1]:02x}{COLORS.get(e,(84,120,112))[2]:02x}"></i>{name}</span>' for e,name in TEAM if e in selected)+'</div>'
     status_legend='<div class="legend"><span class="legend-item"><i class="legend-dot" style="background:#15966b"></i>Moving</span><span class="legend-item"><i class="legend-dot" style="background:#e28a2b"></i>Stationary</span><span class="legend-item"><i class="legend-dot" style="background:#d4474f"></i>Offline</span><span class="legend-item"><i class="legend-dot" style="background:#7b8794"></i>Paused or stale</span></div>'
     st.markdown(route_legend+status_legend,unsafe_allow_html=True)
     map_team=[x for x in team if x["employee_id"] in selected]
-    draw_map(points,map_team,style)
+    draw_map(points,map_team,style,active_customers)
+    visits=get_customer_visits(selected,since=cutoff,until=end,limit=1000)
+    st.subheader("Customer arrival report")
+    if visits:
+        visit_rows=[]
+        for visit in visits:
+            reached=dt(visit["reached_at"]);left=dt(visit["departed_at"])
+            visit_rows.append({"Event":"REACHED","Employee":visit["employee_name"],"Customer":visit["customer_name"],
+              "Reached at":reached.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if reached else visit["reached_at"],
+              "Customer coordinates":f"{visit['customer_latitude']:.6f}, {visit['customer_longitude']:.6f}",
+              "Distance at arrival (m)":round(visit["distance_m"],1),"GPS accuracy (m)":round(visit["accuracy_m"],1),
+              "Visit state":"At customer" if not left else "Departed",
+              "Departed at":left.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if left else "—"})
+        st.caption("Recorded customer arrivals with the capture time, employee, distance, and visit state.")
+        st.dataframe(visit_rows,hide_index=True)
+        st.download_button("Download customer arrival report (CSV)",pd.DataFrame(visit_rows).to_csv(index=False).encode("utf-8"),"decmobile_customer_arrivals.csv","text/csv")
+    else:
+        st.info("No customer arrivals match these employees and dates. Register customer coordinates and monitor an active sharing session to record REACHED events.")
     st.subheader("Employee status")
     rows=[]
     for x in team:

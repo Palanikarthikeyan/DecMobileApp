@@ -2,6 +2,8 @@
 
 Streamlit app for **five consent-based employee location sessions** with a manager dashboard, live status, route history, stop duration, offline intervals, street/satellite maps, and CSV export. It uses real positions provided by each employee's phone browser. It does not generate simulated trips.
 
+Customer geofences are supported: managers can register named customer sites by latitude/longitude, choose an arrival radius, and enable or pause monitoring. When a sufficiently accurate employee location report enters an active customer radius, the app records a `REACHED` visit with the employee, customer, captured arrival time, distance, and GPS accuracy. The manager dashboard shows an in-app arrival alert and a filterable arrival report. A visit is not duplicated while the employee remains inside; after the employee exits the radius, a later entry creates a new visit.
+
 ## Compare with the previous apps
 
 - `demo1/smart_travel_tracker`: rich analytics and adaptive tracking examples, but its routes and readings are explicitly synthetic. Useful as a feature reference, not a source of real employee location data.
@@ -48,6 +50,7 @@ Use HTTPS for phone access. Browser location APIs are blocked on ordinary HTTP c
 - Green markers mean movement detected; orange means stationary at the current sampling resolution; red means no recent connection; gray means sharing is paused.
 - Movement speed is estimated from consecutive coordinates because browser geolocation does not reliably provide speed on every phone. GPS drift can misclassify small movements.
 - The app asks the browser for low-power location while stationary and higher accuracy after movement. Browser APIs do not expose a reliable satellite signal metric or guarantee a switch to cell-tower positioning. This is a best-effort request to the phone's location provider, not direct hardware control.
+- Customer arrival alerts are in the manager dashboard while it is open; this version does not send email, SMS, or push notifications. Arrival time is taken from the phone's location report. The configured radius and reported GPS accuracy affect whether an arrival can be recognized reliably.
 - Offline location events are queued in the phone browser and synced when connectivity returns. The manager shows device network events when available; without one, a missing server heartbeat marks offline after 30 seconds and is labeled an estimate.
 - Time at a location is estimated from reported points within 140 metres and a 10-minute gap. It does not prove that a person stayed there during missing samples.
 - Map layers use OpenStreetMap street tiles and Esri satellite imagery. The map popup and status table link to Google Maps for a coordinate. Map tiles need internet access.
