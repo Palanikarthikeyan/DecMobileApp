@@ -162,8 +162,8 @@ def get_customer_visits(employee_ids=None,since=None,until=None,reported_since=N
     with conn() as db:return [dict(row) for row in db.execute(sql,args).fetchall()]
 
 
-def employee_reached(eid,customer_id):
-    """Record an employee-confirmed arrival using their latest fresh GPS fix."""
+def employee_reached(eid,employee_name,customer_name):
+    """Save the employee's current location as a new customer visit endpoint."""
     t=now()
     with conn() as db:
         presence=db.execute("SELECT client_id,sharing,last_seen FROM presence WHERE employee_id=?",(eid,)).fetchone()
@@ -176,32 +176,17 @@ def employee_reached(eid,customer_id):
         captured=dt(fix["recorded_at"])
         if not captured or t-captured>STALE or t<captured-timedelta(seconds=10):
             return False,"The latest GPS fix is stale. Wait for a new location update and try again."
-        customer=db.execute("SELECT * FROM customers WHERE customer_id=? AND is_active=1",(customer_id,)).fetchone()
-        if not customer:return False,"This customer is inactive or unavailable."
         accuracy=float(fix["accuracy_m"]); lat=float(fix["latitude"]);lon=float(fix["longitude"])
-        distance=dist((lat,lon),(customer["latitude"],customer["longitude"]))
-        if accuracy>max(50.0,min(150.0,float(customer["radius_m"]))):
-            return False,f"GPS accuracy is too low (±{accuracy:.0f} m). Wait for a more accurate fix."
-        if distance>float(customer["radius_m"]):
-            return False,f"You are about {distance:.0f} m from {customer['customer_name']}; the arrival radius is {customer['radius_m']:.0f} m."
-        open_visit=db.execute("""SELECT * FROM customer_visits WHERE employee_id=? AND customer_id=? AND departed_at IS NULL
-          ORDER BY reached_at DESC LIMIT 1""",(eid,customer_id)).fetchone()
-        if open_visit:
-            if open_visit["confirmation_status"]=="rejected":
-                db.execute("UPDATE customer_visits SET departed_at=? WHERE visit_id=?",(iso(t),open_visit["visit_id"]))
-            else:
-                if open_visit["confirmation_status"]=="pending" and open_visit["arrival_source"]=="geofence":
-                    db.execute("""UPDATE customer_visits SET arrival_source='employee_button',source_event_key=?,reached_at=?,
-                      latitude=?,longitude=?,accuracy_m=?,distance_m=?,received_at=? WHERE visit_id=?""",
-                      (f"{fix['client_id']}:{fix['client_seq']}",iso(captured),lat,lon,accuracy,distance,iso(t),open_visit["visit_id"]))
-                    return True,"Arrival submitted to your manager for confirmation."
-                return True,"Your arrival is already recorded and waiting for manager review." if open_visit["confirmation_status"]=="pending" else "Your arrival is already confirmed."
+        label=customer_name.strip()[:120] if customer_name and customer_name.strip() else f"Visit · {employee_name} · {captured.astimezone().strftime('%Y-%m-%d %H:%M')}"
+        customer_id=str(uuid.uuid4())
+        db.execute("""INSERT INTO customers(customer_id,customer_name,latitude,longitude,radius_m,is_active,created_at,updated_at)
+          VALUES(?,?,?,?,25,0,?,?)""",(customer_id,label,lat,lon,iso(t),iso(t)))
         db.execute("""INSERT INTO customer_visits(visit_id,employee_id,customer_id,session_id,source_event_key,reached_at,
           latitude,longitude,accuracy_m,distance_m,received_at,arrival_source,confirmation_status)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,'employee_button','pending')""",
           (str(uuid.uuid4()),eid,customer_id,fix["session_id"],f"{fix['client_id']}:{fix['client_seq']}",iso(captured),
-           lat,lon,accuracy,distance,iso(t)))
-        return True,"Arrival submitted to your manager for confirmation."
+           lat,lon,accuracy,0.0,iso(t)))
+        return True,f"REACHED saved at {lat:.6f}, {lon:.6f}. Your manager can review this visit."
 
 
 def save_update(eid,payload):
@@ -357,16 +342,18 @@ def stay_rows(points,team):
               "Time at area":duration(max(0,(end-first["_dt"]).total_seconds())),"Points":len(v),"Session":sid[:8],"_sort":last["_dt"]})
     return sorted(rows,key=lambda x:x["_sort"],reverse=True)
 
-def draw_map(points, team, style="Street", customers=None):
+def draw_map(points, team, style="Street", customers=None, arrival_points=None):
     customers=customers or []
-    if not points and not any(x["latitude"] is not None for x in team) and not customers:
-        st.info("No locations yet. Register customer sites or have employees start a sharing session on their phones.");return
+    arrival_points=arrival_points or []
+    if not points and not any(x["latitude"] is not None for x in team) and not customers and not arrival_points:
+        st.info("No locations yet. Employees can start a sharing session on their phones.");return
     import folium
     from streamlit_folium import st_folium
     latest={x["employee_id"]:x for x in team if x["latitude"] is not None}
     centers=[[x["latitude"],x["longitude"]] for x in latest.values()]
     if not centers and points:centers=[[points[-1]["latitude"],points[-1]["longitude"]]]
     centers.extend([[x["latitude"],x["longitude"]] for x in customers])
+    centers.extend([[x["latitude"],x["longitude"]] for x in arrival_points])
     if not centers:centers=[[points[-1]["latitude"],points[-1]["longitude"]]]
     if style=="Satellite imagery":
         fmap=folium.Map(location=centers[0],zoom_start=12,tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",attr="Tiles © Esri",control_scale=True)
@@ -391,6 +378,13 @@ def draw_map(points, team, style="Street", customers=None):
         popup=(f"<b>Customer: {name}</b><br>Arrival radius: {radius:.0f} m<br>"
                f"{lat:.6f}, {lon:.6f}<br><a target='_blank' href='https://www.google.com/maps?q={lat},{lon}'>Open customer in Google Maps</a>")
         folium.Marker([lat,lon],tooltip=f"Customer · {name}",popup=folium.Popup(popup,max_width=300),icon=folium.Icon(color="blue",icon="info-sign")).add_to(fmap)
+    for visit in arrival_points:
+        lat,lon=float(visit["latitude"]),float(visit["longitude"])
+        name=html.escape(str(visit["customer_name"]));employee=html.escape(str(visit["employee_name"]))
+        stamp=dt(visit["reached_at"]);when=stamp.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if stamp else "Unknown"
+        popup=(f"<b>REACHED: {name}</b><br>{employee} · {when}<br>GPS accuracy ±{visit['accuracy_m']:.0f} m<br>"
+               f"{lat:.6f}, {lon:.6f}<br><a target='_blank' href='https://www.google.com/maps?q={lat},{lon}'>Open in Google Maps</a>")
+        folium.Marker([lat,lon],tooltip=f"REACHED · {name} · {employee}",popup=folium.Popup(popup,max_width=330),icon=folium.Icon(color="green",icon="flag")).add_to(fmap)
     for eid,x in latest.items():
         color=x["state_color"]
         lat,lon=x["latitude"],x["longitude"]
@@ -511,8 +505,8 @@ def manager():
     status_legend='<div class="legend"><span class="legend-item"><i class="legend-dot" style="background:#15966b"></i>Moving</span><span class="legend-item"><i class="legend-dot" style="background:#e28a2b"></i>Stationary</span><span class="legend-item"><i class="legend-dot" style="background:#d4474f"></i>Offline</span><span class="legend-item"><i class="legend-dot" style="background:#7b8794"></i>Paused or stale</span></div>'
     st.markdown(route_legend+status_legend,unsafe_allow_html=True)
     map_team=[x for x in team if x["employee_id"] in selected]
-    draw_map(points,map_team,style,active_customers)
     visits=get_customer_visits(selected,since=cutoff,until=end,limit=1000)
+    draw_map(points,map_team,style,active_customers,visits)
     st.subheader("Customer arrival report")
     if visits:
         pending_visits=[visit for visit in visits if visit["confirmation_status"]=="pending"]
@@ -634,15 +628,12 @@ else:
         tracker=components.declare_component("decmobile_location_tracker",path=str(ROOT/"components"/"location_tracker"))
         payload=tracker(employee_id=employee_id,employee_name=employee_name,ack_seq=ack_seq(employee_id,prior["client_id"] if prior else None),key=f"decmobile-tracker-{employee_id}",default=None)
         save_update(employee_id,payload)
-        customers=get_customers(active_only=True)
-        if customers:
-            st.subheader("Customer arrival")
-            customer_id=st.selectbox("Select the customer site you reached",[x["customer_id"] for x in customers],format_func=lambda key:next((f"{x['customer_name']} · {x['latitude']:.5f}, {x['longitude']:.5f}" for x in customers if x["customer_id"]==key),key))
-            if st.button("REACHED",type="primary",use_container_width=True):
-                ok,message=employee_reached(employee_id,customer_id)
-                (st.success if ok else st.error)(message)
-        else:
-            st.info("No active customer sites are registered yet. Ask your manager to add the customer coordinates first.")
+        st.subheader("Customer arrival")
+        visit_name=st.text_input("Customer or service location name (optional)",max_chars=120,placeholder="Leave blank to label it with your name and arrival time")
+        st.caption("When you press REACHED, your latest phone location is saved as this visit's customer endpoint and sent to the manager dashboard.")
+        if st.button("REACHED",type="primary",use_container_width=True):
+            ok,message=employee_reached(employee_id,employee_name,visit_name)
+            (st.success if ok else st.error)(message)
         st.caption("Keep this page open for reliable updates. Browser tracking may pause if the phone locks or suspends this tab.")
     else:st.info("Location access is not requested until you check consent and press Start sharing.")
 st.divider();st.caption("Employee GPS is shared only during an active, consented session. History is stored in the local SQLite database on this server.")

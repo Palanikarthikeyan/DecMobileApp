@@ -2,7 +2,7 @@
 
 Streamlit app for **five consent-based employee location sessions** with a manager dashboard, live status, route history, stop duration, offline intervals, street/satellite maps, and CSV export. It uses real positions provided by each employee's phone browser. It does not generate simulated trips.
 
-Customer geofences are supported: managers can register named customer sites by latitude/longitude, choose an arrival radius, and enable or pause monitoring. Employees can select their customer and press **REACHED** after arriving. The app validates that the latest GPS fix is fresh, accurate enough, and inside the configured radius, then records the employee's coordinates, captured time, distance, accuracy, and submission time. Automatic geofence arrivals are also recorded. Managers can confirm or reject pending arrivals; the review status, reviewer, and time are retained in the dashboard report and CSV. A visit is not duplicated while the employee remains inside; after the employee exits the radius, a later entry creates a new visit.
+Employees do not need customer coordinates entered in advance. They may type a customer or service-location name and press **REACHED**; the app saves their latest fresh GPS fix as the visit endpoint and creates the corresponding customer location record automatically. If the name is blank, the app labels the endpoint with the employee and arrival time. The manager sees the endpoint marker on the map and its coordinates, time, and GPS accuracy in the report, then can confirm or reject the arrival. Existing manager-entered customer geofences remain optional and can also record automatic arrivals. The manager review status, reviewer, and time are retained in the report and CSV.
 
 ## Compare with the previous apps
 
@@ -42,7 +42,7 @@ The SQLite database is created at `data/decmobile.sqlite3`. The manager can also
 2. They review the consent statement, opt in, tap **Start sharing**, and grant location permission.
 3. While the page stays open, the phone browser requests a location fix about every five seconds and reports it to the server.
 4. Employee taps **Stop sharing** to end the session. The manager sees current state, route trail, recorded times, estimated stays, offline intervals, and downloadable history.
-5. At an active customer site, employee selects that customer and taps **REACHED**. Manager reviews the reported employee coordinates and GPS quality, then confirms or rejects the arrival in the dashboard.
+5. At a customer or service location, employee may enter a name and taps **REACHED**. The phone's latest location becomes the saved visit endpoint. Manager reviews the map marker, reported coordinates, timestamp, and GPS accuracy, then confirms or rejects the arrival in the dashboard.
 
 Use HTTPS for phone access. Browser location APIs are blocked on ordinary HTTP connections except localhost. Location collection begins only when the employee opts in and starts sharing.
 
