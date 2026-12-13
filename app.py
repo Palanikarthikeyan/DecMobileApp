@@ -72,6 +72,14 @@ def init_db():
           source_event_key TEXT NOT NULL,reached_at TEXT NOT NULL,
           latitude REAL NOT NULL,longitude REAL NOT NULL,accuracy_m REAL NOT NULL,distance_m REAL NOT NULL,
           received_at TEXT NOT NULL,departed_at TEXT)""")
+        visit_columns={row["name"] for row in d.execute("PRAGMA table_info(customer_visits)")}
+        for column,definition in {
+          "arrival_source":"TEXT NOT NULL DEFAULT 'geofence'",
+          "confirmation_status":"TEXT NOT NULL DEFAULT 'pending'",
+          "confirmed_at":"TEXT",
+          "confirmed_by":"TEXT"}.items():
+            if column not in visit_columns:
+                d.execute(f"ALTER TABLE customer_visits ADD COLUMN {column} {definition}")
         d.execute("CREATE INDEX IF NOT EXISTS idx_customer_visits_reached ON customer_visits(reached_at DESC)")
         d.execute("CREATE INDEX IF NOT EXISTS idx_customer_visits_active ON customer_visits(employee_id,customer_id,departed_at)")
         d.executemany("INSERT OR IGNORE INTO employees VALUES (?,?)",TEAM)
@@ -152,6 +160,48 @@ def get_customer_visits(employee_ids=None,since=None,until=None,reported_since=N
     if reported_since:sql+=" AND v.received_at>=?";args.append(iso(reported_since))
     sql+=" ORDER BY v.reached_at DESC LIMIT ?";args.append(int(limit))
     with conn() as db:return [dict(row) for row in db.execute(sql,args).fetchall()]
+
+
+def employee_reached(eid,customer_id):
+    """Record an employee-confirmed arrival using their latest fresh GPS fix."""
+    t=now()
+    with conn() as db:
+        presence=db.execute("SELECT client_id,sharing,last_seen FROM presence WHERE employee_id=?",(eid,)).fetchone()
+        if not presence or not presence["sharing"] or not presence["last_seen"] or t-(dt(presence["last_seen"]) or t)>STALE:
+            return False,"Location sharing is not active or the latest phone update is stale. Keep sharing and try again."
+        fix=db.execute("""SELECT * FROM tracking_events WHERE employee_id=? AND client_id=? AND event_type='location'
+          ORDER BY recorded_at DESC LIMIT 1""",(eid,presence["client_id"])).fetchone()
+        if not fix or fix["latitude"] is None or fix["longitude"] is None or fix["accuracy_m"] is None:
+            return False,"A current GPS location is not available yet. Wait for a location update and try again."
+        captured=dt(fix["recorded_at"])
+        if not captured or t-captured>STALE or t<captured-timedelta(seconds=10):
+            return False,"The latest GPS fix is stale. Wait for a new location update and try again."
+        customer=db.execute("SELECT * FROM customers WHERE customer_id=? AND is_active=1",(customer_id,)).fetchone()
+        if not customer:return False,"This customer is inactive or unavailable."
+        accuracy=float(fix["accuracy_m"]); lat=float(fix["latitude"]);lon=float(fix["longitude"])
+        distance=dist((lat,lon),(customer["latitude"],customer["longitude"]))
+        if accuracy>max(50.0,min(150.0,float(customer["radius_m"]))):
+            return False,f"GPS accuracy is too low (±{accuracy:.0f} m). Wait for a more accurate fix."
+        if distance>float(customer["radius_m"]):
+            return False,f"You are about {distance:.0f} m from {customer['customer_name']}; the arrival radius is {customer['radius_m']:.0f} m."
+        open_visit=db.execute("""SELECT * FROM customer_visits WHERE employee_id=? AND customer_id=? AND departed_at IS NULL
+          ORDER BY reached_at DESC LIMIT 1""",(eid,customer_id)).fetchone()
+        if open_visit:
+            if open_visit["confirmation_status"]=="rejected":
+                db.execute("UPDATE customer_visits SET departed_at=? WHERE visit_id=?",(iso(t),open_visit["visit_id"]))
+            else:
+                if open_visit["confirmation_status"]=="pending" and open_visit["arrival_source"]=="geofence":
+                    db.execute("""UPDATE customer_visits SET arrival_source='employee_button',source_event_key=?,reached_at=?,
+                      latitude=?,longitude=?,accuracy_m=?,distance_m=?,received_at=? WHERE visit_id=?""",
+                      (f"{fix['client_id']}:{fix['client_seq']}",iso(captured),lat,lon,accuracy,distance,iso(t),open_visit["visit_id"]))
+                    return True,"Arrival submitted to your manager for confirmation."
+                return True,"Your arrival is already recorded and waiting for manager review." if open_visit["confirmation_status"]=="pending" else "Your arrival is already confirmed."
+        db.execute("""INSERT INTO customer_visits(visit_id,employee_id,customer_id,session_id,source_event_key,reached_at,
+          latitude,longitude,accuracy_m,distance_m,received_at,arrival_source,confirmation_status)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,'employee_button','pending')""",
+          (str(uuid.uuid4()),eid,customer_id,fix["session_id"],f"{fix['client_id']}:{fix['client_seq']}",iso(captured),
+           lat,lon,accuracy,distance,iso(t)))
+        return True,"Arrival submitted to your manager for confirmation."
 
 
 def save_update(eid,payload):
@@ -452,7 +502,8 @@ def manager():
         latest_arrival=recent_arrivals[0]
         arrived=dt(latest_arrival["reached_at"])
         arrived_text=arrived.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if arrived else latest_arrival["reached_at"]
-        st.success(f"REACHED · {latest_arrival['employee_name']} reached {latest_arrival['customer_name']} at {arrived_text} (GPS accuracy ±{latest_arrival['accuracy_m']:.0f} m).")
+        state_label={"pending":"awaiting manager confirmation","confirmed":"manager confirmed","rejected":"rejected by manager"}.get(latest_arrival["confirmation_status"],"awaiting manager confirmation")
+        st.success(f"REACHED · {latest_arrival['employee_name']} reached {latest_arrival['customer_name']} at {arrived_text} (GPS accuracy ±{latest_arrival['accuracy_m']:.0f} m; {state_label}).")
     else:
         st.caption("No customer arrival recorded in the last 15 minutes.")
     st.subheader("Team map")
@@ -464,13 +515,32 @@ def manager():
     visits=get_customer_visits(selected,since=cutoff,until=end,limit=1000)
     st.subheader("Customer arrival report")
     if visits:
+        pending_visits=[visit for visit in visits if visit["confirmation_status"]=="pending"]
+        if pending_visits:
+            st.markdown("**Arrivals awaiting your confirmation**")
+            for visit in pending_visits[:20]:
+                arrived=dt(visit["reached_at"])
+                arrived_label=arrived.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if arrived else visit["reached_at"]
+                st.write(f"{visit['employee_name']} · {visit['customer_name']} · {arrived_label} · employee at {visit['latitude']:.6f}, {visit['longitude']:.6f} · {visit['distance_m']:.0f} m from customer · GPS ±{visit['accuracy_m']:.0f} m")
+                c1,c2=st.columns(2)
+                if c1.button("Confirm arrival",key=f"confirm-{visit['visit_id']}",type="primary"):
+                    with conn() as db:db.execute("UPDATE customer_visits SET confirmation_status='confirmed',confirmed_at=?,confirmed_by=? WHERE visit_id=? AND confirmation_status='pending'",(iso(now()),auth_user["username"],visit["visit_id"]))
+                    st.rerun()
+                if c2.button("Reject arrival",key=f"reject-{visit['visit_id']}"):
+                    with conn() as db:db.execute("UPDATE customer_visits SET confirmation_status='rejected',confirmed_at=?,confirmed_by=? WHERE visit_id=? AND confirmation_status='pending'",(iso(now()),auth_user["username"],visit["visit_id"]))
+                    st.rerun()
         visit_rows=[]
         for visit in visits:
             reached=dt(visit["reached_at"]);left=dt(visit["departed_at"])
             visit_rows.append({"Event":"REACHED","Employee":visit["employee_name"],"Customer":visit["customer_name"],
               "Reached at":reached.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if reached else visit["reached_at"],
+              "Arrival source":"Employee button" if visit["arrival_source"]=="employee_button" else "GPS geofence",
+              "Employee coordinates":f"{visit['latitude']:.6f}, {visit['longitude']:.6f}",
               "Customer coordinates":f"{visit['customer_latitude']:.6f}, {visit['customer_longitude']:.6f}",
               "Distance at arrival (m)":round(visit["distance_m"],1),"GPS accuracy (m)":round(visit["accuracy_m"],1),
+              "Manager review":{"pending":"Pending","confirmed":"Confirmed","rejected":"Rejected"}.get(visit["confirmation_status"],"Pending"),
+              "Reviewed by":visit["confirmed_by"] or "—",
+              "Reviewed at":(dt(visit["confirmed_at"]).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if dt(visit["confirmed_at"]) else "—"),
               "Visit state":"At customer" if not left else "Departed",
               "Departed at":left.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if left else "—"})
         st.caption("Recorded customer arrivals with the capture time, employee, distance, and visit state.")
@@ -564,6 +634,15 @@ else:
         tracker=components.declare_component("decmobile_location_tracker",path=str(ROOT/"components"/"location_tracker"))
         payload=tracker(employee_id=employee_id,employee_name=employee_name,ack_seq=ack_seq(employee_id,prior["client_id"] if prior else None),key=f"decmobile-tracker-{employee_id}",default=None)
         save_update(employee_id,payload)
+        customers=get_customers(active_only=True)
+        if customers:
+            st.subheader("Customer arrival")
+            customer_id=st.selectbox("Select the customer site you reached",[x["customer_id"] for x in customers],format_func=lambda key:next((f"{x['customer_name']} · {x['latitude']:.5f}, {x['longitude']:.5f}" for x in customers if x["customer_id"]==key),key))
+            if st.button("REACHED",type="primary",use_container_width=True):
+                ok,message=employee_reached(employee_id,customer_id)
+                (st.success if ok else st.error)(message)
+        else:
+            st.info("No active customer sites are registered yet. Ask your manager to add the customer coordinates first.")
         st.caption("Keep this page open for reliable updates. Browser tracking may pause if the phone locks or suspends this tab.")
     else:st.info("Location access is not requested until you check consent and press Start sharing.")
 st.divider();st.caption("Employee GPS is shared only during an active, consented session. History is stored in the local SQLite database on this server.")
