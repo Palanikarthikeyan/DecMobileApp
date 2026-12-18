@@ -4,6 +4,8 @@ Streamlit app for **five consent-based employee location sessions** with a manag
 
 Employees do not need customer coordinates entered in advance. They may type a customer or service-location name and press **REACHED**; the app saves their latest fresh GPS fix as the visit endpoint and creates the corresponding customer location record automatically. If the name is blank, the app labels the endpoint with the employee and arrival time. The manager sees the endpoint marker on the map and its coordinates, time, and GPS accuracy in the report, then can confirm or reject the arrival. Existing manager-entered customer geofences remain optional and can also record automatic arrivals. The manager review status, reviewer, and time are retained in the report and CSV.
 
+For factory-to-customer reporting, employees press **START FROM FACTORY** before departure. This records the departure timestamp and GPS coordinates. When they press **REACHED**, the manager report and CSV show the factory departure time, customer arrival time, elapsed travel duration, factory coordinates, and customer coordinates. If the employee does not record a factory departure, the arrival is still saved and the travel duration is shown as not recorded.
+
 Managers can clear test arrival records from the **Clear test REACHED data** section below the customer arrival report. This removes arrival records and employee-created endpoint points while preserving GPS travel history, employee accounts, and manager-registered customer sites. The manager must type the confirmation phrase before the delete button is enabled.
 
 ## Compare with the previous apps
@@ -44,7 +46,7 @@ The SQLite database is created at `data/decmobile.sqlite3`. The manager can also
 2. They review the consent statement, opt in, tap **Start sharing**, and grant location permission.
 3. While the page stays open, the phone browser requests a location fix about every five seconds and reports it to the server.
 4. Employee taps **Stop sharing** to end the session. The manager sees current state, route trail, recorded times, estimated stays, offline intervals, and downloadable history.
-5. At a customer or service location, employee may enter a name and taps **REACHED**. The phone's latest location becomes the saved visit endpoint. Manager reviews the map marker, reported coordinates, timestamp, and GPS accuracy, then confirms or rejects the arrival in the dashboard.
+5. At the factory, employee taps **START FROM FACTORY**. At the customer or service location, they may enter a name and tap **REACHED**. The manager report shows departure and arrival times, travel duration, and both GPS points, then the manager confirms or rejects the arrival.
 
 Use HTTPS for phone access. Browser location APIs are blocked on ordinary HTTP connections except localhost. Location collection begins only when the employee opts in and starts sharing.
 

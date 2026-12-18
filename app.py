@@ -72,12 +72,18 @@ def init_db():
           source_event_key TEXT NOT NULL,reached_at TEXT NOT NULL,
           latitude REAL NOT NULL,longitude REAL NOT NULL,accuracy_m REAL NOT NULL,distance_m REAL NOT NULL,
           received_at TEXT NOT NULL,departed_at TEXT)""")
+        d.execute("""CREATE TABLE IF NOT EXISTS factory_departures(
+          journey_id TEXT PRIMARY KEY,employee_id TEXT NOT NULL REFERENCES employees(employee_id),
+          session_id TEXT,source_event_key TEXT NOT NULL,started_at TEXT NOT NULL,
+          latitude REAL NOT NULL,longitude REAL NOT NULL,accuracy_m REAL NOT NULL,
+          reached_visit_id TEXT)""")
         visit_columns={row["name"] for row in d.execute("PRAGMA table_info(customer_visits)")}
         for column,definition in {
           "arrival_source":"TEXT NOT NULL DEFAULT 'geofence'",
           "confirmation_status":"TEXT NOT NULL DEFAULT 'pending'",
           "confirmed_at":"TEXT",
-          "confirmed_by":"TEXT"}.items():
+          "confirmed_by":"TEXT",
+          "travel_start_id":"TEXT"}.items():
             if column not in visit_columns:
                 d.execute(f"ALTER TABLE customer_visits ADD COLUMN {column} {definition}")
         d.execute("CREATE INDEX IF NOT EXISTS idx_customer_visits_reached ON customer_visits(reached_at DESC)")
@@ -149,8 +155,10 @@ def get_customers(active_only=False):
 def get_customer_visits(employee_ids=None,since=None,until=None,reported_since=None,limit=500):
     if employee_ids is not None and not employee_ids:return []
     sql="""SELECT v.*,e.name AS employee_name,c.customer_name,c.latitude AS customer_latitude,
-      c.longitude AS customer_longitude,c.radius_m FROM customer_visits v
-      JOIN employees e USING(employee_id) JOIN customers c USING(customer_id) WHERE 1=1"""
+      c.longitude AS customer_longitude,c.radius_m,f.started_at AS travel_started_at,
+      f.latitude AS factory_latitude,f.longitude AS factory_longitude,f.accuracy_m AS factory_accuracy_m
+      FROM customer_visits v JOIN employees e USING(employee_id) JOIN customers c USING(customer_id)
+      LEFT JOIN factory_departures f ON f.journey_id=v.travel_start_id WHERE 1=1"""
     args=[]
     if employee_ids is not None:
         sql+=f" AND v.employee_id IN ({','.join('?' for _ in employee_ids)})"
@@ -169,9 +177,36 @@ def clear_reached_data():
           WHERE v.arrival_source='employee_button' AND c.is_active=0""").fetchall()
         deleted=db.execute("SELECT COUNT(*) n FROM customer_visits").fetchone()["n"]
         db.execute("DELETE FROM customer_visits")
+        journeys=db.execute("SELECT COUNT(*) n FROM factory_departures").fetchone()["n"]
+        db.execute("DELETE FROM factory_departures")
         for row in generated:
             db.execute("DELETE FROM customers WHERE customer_id=? AND is_active=0",(row["customer_id"],))
-    return int(deleted),len(generated)
+    return int(deleted),len(generated),int(journeys)
+
+
+def employee_start_factory(eid):
+    """Record the employee's explicit departure time and GPS point at the factory."""
+    t=now()
+    with conn() as db:
+        presence=db.execute("SELECT client_id,sharing,last_seen FROM presence WHERE employee_id=?",(eid,)).fetchone()
+        if not presence or not presence["sharing"] or not presence["last_seen"] or t-(dt(presence["last_seen"]) or t)>STALE:
+            return False,"Location sharing is not active or the latest phone update is stale. Keep sharing and try again."
+        fix=db.execute("""SELECT * FROM tracking_events WHERE employee_id=? AND client_id=? AND event_type='location'
+          ORDER BY recorded_at DESC LIMIT 1""",(eid,presence["client_id"])).fetchone()
+        if not fix or fix["latitude"] is None or fix["longitude"] is None or fix["accuracy_m"] is None:
+            return False,"A current GPS location is not available yet. Wait for a location update and try again."
+        captured=dt(fix["recorded_at"])
+        if not captured or t-captured>STALE or t<captured-timedelta(seconds=10):
+            return False,"The latest GPS fix is stale. Wait for a new location update and try again."
+        active=db.execute("SELECT started_at FROM factory_departures WHERE employee_id=? AND reached_visit_id IS NULL ORDER BY started_at DESC LIMIT 1",(eid,)).fetchone()
+        if active:
+            stamp=dt(active["started_at"])
+            return True,f"Factory departure is already recorded{(' at '+stamp.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')) if stamp else ''}. Press REACHED when you arrive."
+        db.execute("""INSERT INTO factory_departures(journey_id,employee_id,session_id,source_event_key,started_at,
+          latitude,longitude,accuracy_m) VALUES(?,?,?,?,?,?,?,?)""",
+          (str(uuid.uuid4()),eid,fix["session_id"],f"{fix['client_id']}:{fix['client_seq']}",iso(captured),
+           float(fix["latitude"]),float(fix["longitude"]),float(fix["accuracy_m"])))
+        return True,f"Factory departure saved at {captured.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}."
 
 
 def employee_reached(eid,employee_name,customer_name):
@@ -193,11 +228,16 @@ def employee_reached(eid,employee_name,customer_name):
         customer_id=str(uuid.uuid4())
         db.execute("""INSERT INTO customers(customer_id,customer_name,latitude,longitude,radius_m,is_active,created_at,updated_at)
           VALUES(?,?,?,?,25,0,?,?)""",(customer_id,label,lat,lon,iso(t),iso(t)))
+        visit_id=str(uuid.uuid4())
         db.execute("""INSERT INTO customer_visits(visit_id,employee_id,customer_id,session_id,source_event_key,reached_at,
-          latitude,longitude,accuracy_m,distance_m,received_at,arrival_source,confirmation_status)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,'employee_button','pending')""",
-          (str(uuid.uuid4()),eid,customer_id,fix["session_id"],f"{fix['client_id']}:{fix['client_seq']}",iso(captured),
-           lat,lon,accuracy,0.0,iso(t)))
+          latitude,longitude,accuracy_m,distance_m,received_at,arrival_source,confirmation_status,travel_start_id)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,'employee_button','pending',?)""",
+          (visit_id,eid,customer_id,fix["session_id"],f"{fix['client_id']}:{fix['client_seq']}",iso(captured),
+           lat,lon,accuracy,0.0,iso(t),None))
+        journey=db.execute("SELECT journey_id FROM factory_departures WHERE employee_id=? AND reached_visit_id IS NULL ORDER BY started_at DESC LIMIT 1",(eid,)).fetchone()
+        if journey:
+            db.execute("UPDATE customer_visits SET travel_start_id=? WHERE visit_id=?",(journey["journey_id"],visit_id))
+            db.execute("UPDATE factory_departures SET reached_visit_id=? WHERE journey_id=?",(visit_id,journey["journey_id"]))
         return True,f"REACHED saved at {lat:.6f}, {lon:.6f}. Your manager can review this visit."
 
 
@@ -523,12 +563,12 @@ def manager():
     draw_map(points,map_team,style,active_customers,visits)
     st.subheader("Customer arrival report")
     with st.expander("Clear test REACHED data"):
-        st.warning("This removes all customer arrival records and employee-created endpoint points from every employee. GPS travel history, employee accounts, and manager-registered customer sites are kept.")
+        st.warning("This removes all customer arrival records, employee-created endpoint points, and factory departure records from every employee. GPS travel history, employee accounts, and manager-registered customer sites are kept.")
         clear_phrase=st.text_input('Type "CLEAR REACHED DATA" to enable the delete button',key="clear_reached_phrase")
         if st.button("Delete all REACHED data",type="primary",disabled=clear_phrase!="CLEAR REACHED DATA",key="delete_reached_data"):
-            visits_deleted,endpoints_deleted=clear_reached_data()
+            visits_deleted,endpoints_deleted,journeys_deleted=clear_reached_data()
             st.session_state.pop("clear_reached_phrase",None)
-            st.success(f"Cleared {visits_deleted} REACHED record(s) and {endpoints_deleted} generated endpoint point(s).")
+            st.success(f"Cleared {visits_deleted} REACHED record(s), {endpoints_deleted} generated endpoint point(s), and {journeys_deleted} factory departure record(s).")
             st.rerun()
     if visits:
         pending_visits=[visit for visit in visits if visit["confirmation_status"]=="pending"]
@@ -548,8 +588,13 @@ def manager():
         visit_rows=[]
         for visit in visits:
             reached=dt(visit["reached_at"]);left=dt(visit["departed_at"])
+            travel_start=dt(visit["travel_started_at"])
+            travel_seconds=max(0,(reached-travel_start).total_seconds()) if reached and travel_start else None
             visit_rows.append({"Event":"REACHED","Employee":visit["employee_name"],"Customer":visit["customer_name"],
               "Reached at":reached.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if reached else visit["reached_at"],
+              "Factory departure time":travel_start.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if travel_start else "Not recorded",
+              "Travel duration":duration(travel_seconds) if travel_seconds is not None else "Not recorded",
+              "Factory coordinates":f"{visit['factory_latitude']:.6f}, {visit['factory_longitude']:.6f}" if visit["factory_latitude"] is not None else "—",
               "Arrival source":"Employee button" if visit["arrival_source"]=="employee_button" else "GPS geofence",
               "Employee coordinates":f"{visit['latitude']:.6f}, {visit['longitude']:.6f}",
               "Customer coordinates":f"{visit['customer_latitude']:.6f}, {visit['customer_longitude']:.6f}",
@@ -651,8 +696,12 @@ else:
         payload=tracker(employee_id=employee_id,employee_name=employee_name,ack_seq=ack_seq(employee_id,prior["client_id"] if prior else None),key=f"decmobile-tracker-{employee_id}",default=None)
         save_update(employee_id,payload)
         st.subheader("Customer arrival")
+        st.caption("At the factory, save your departure point and time before travelling.")
+        if st.button("START FROM FACTORY",use_container_width=True,key=f"factory-start-{employee_id}"):
+            ok,message=employee_start_factory(employee_id)
+            (st.success if ok else st.error)(message)
         visit_name=st.text_input("Customer or service location name (optional)",max_chars=120,placeholder="Leave blank to label it with your name and arrival time")
-        st.caption("When you press REACHED, your latest phone location is saved as this visit's customer endpoint and sent to the manager dashboard.")
+        st.caption("At the customer, press REACHED. The manager report will show arrival time and, if you started at the factory, departure time and travel duration.")
         if st.button("REACHED",type="primary",use_container_width=True):
             ok,message=employee_reached(employee_id,employee_name,visit_name)
             (st.success if ok else st.error)(message)
