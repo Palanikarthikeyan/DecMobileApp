@@ -360,6 +360,7 @@ def draw_map(points, team, style="Street", customers=None, arrival_points=None):
     if not points and not any(x["latitude"] is not None for x in team) and not customers and not arrival_points:
         st.info("No locations yet. Employees can start a sharing session on their phones.");return
     import folium
+    from folium.plugins import Fullscreen
     from streamlit_folium import st_folium
     latest={x["employee_id"]:x for x in team if x["latitude"] is not None}
     centers=[[x["latitude"],x["longitude"]] for x in latest.values()]
@@ -371,6 +372,7 @@ def draw_map(points, team, style="Street", customers=None, arrival_points=None):
         fmap=folium.Map(location=centers[0],zoom_start=12,tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",attr="Tiles © Esri",control_scale=True)
     else:
         fmap=folium.Map(location=centers[0],zoom_start=12,tiles="OpenStreetMap",control_scale=True)
+    Fullscreen(position="topright",title="View full screen",title_cancel="Exit full screen",force_separate_button=True).add_to(fmap)
     paths={}
     for point in points:
         if point.get("session_id"):
