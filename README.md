@@ -4,7 +4,7 @@ Streamlit app for **five consent-based employee location sessions** with a manag
 
 Employees do not need customer coordinates entered in advance. They may type a customer or service-location name and press **REACHED**; the app saves their latest fresh GPS fix as the visit endpoint and creates the corresponding customer location record automatically. If the name is blank, the app labels the endpoint with the employee and arrival time. The manager sees the endpoint marker on the map and its coordinates, time, and GPS accuracy in the report, then can confirm or reject the arrival. Existing manager-entered customer geofences remain optional and can also record automatic arrivals. The manager review status, reviewer, and time are retained in the report and CSV.
 
-For factory-to-customer reporting, employees press **START FROM FACTORY** before departure. This records the departure timestamp and GPS coordinates. When they press **REACHED**, the manager report and CSV show the factory departure time, customer arrival time, elapsed travel duration, factory coordinates, and customer coordinates. If the employee does not record a factory departure, the arrival is still saved and the travel duration is shown as not recorded.
+For trip reporting, employees press **START TRIP** at the factory before the first departure, then press **REACHED** at the customer. After service, they press **START TRIP** again before travelling to the next customer and press **REACHED** on arrival. Each trip stores its start timestamp, start coordinates and origin label; the linked REACHED report shows the travel start time, travel duration, arrival time, start/end coordinates and customer. The manager's **Employee status** section shows the active trip's elapsed travel time or the current service time since the latest REACHED. If a trip start was not recorded, the arrival still appears and travel duration is marked as not recorded.
 
 Managers can clear test arrival records from the **Clear test REACHED data** section below the customer arrival report. This removes arrival records and employee-created endpoint points while preserving GPS travel history, employee accounts, and manager-registered customer sites. The manager must type the confirmation phrase before the delete button is enabled.
 
@@ -42,11 +42,13 @@ The SQLite database is created at `data/decmobile.sqlite3`. The manager can also
 
 ## Employee workflow
 
-1. Employee signs into their assigned account on their phone over HTTPS.
-2. They review the consent statement, opt in, tap **Start sharing**, and grant location permission.
+1. Employee signs into their assigned account on their phone over HTTPS once for the work session.
+2. They review consent, opt in, tap **Start sharing**, and grant location permission. Keep this sharing session active across the workday; starting or ending individual trips does not require restarting location sharing.
 3. While the page stays open, the phone browser requests a location fix about every five seconds and reports it to the server.
-4. Employee taps **Stop sharing** to end the session. The manager sees current state, route trail, recorded times, estimated stays, offline intervals, and downloadable history.
-5. At the factory, employee taps **START FROM FACTORY**. At the customer or service location, they may enter a name and tap **REACHED**. The manager report shows departure and arrival times, travel duration, and both GPS points, then the manager confirms or rejects the arrival.
+4. At the factory, tap **START TRIP**. At each customer, enter a name if desired and tap **REACHED**. After service, tap **START TRIP** to record the next leg's start. Repeat for each customer visit.
+5. The manager sees employee status, trip/service elapsed time, each trip's start and REACHED times, duration, and coordinates. The employee taps **Stop sharing** only when their workday tracking session is finished.
+
+This is still browser-based tracking: phone browsers can pause location collection when the screen locks, the tab is suspended, the browser is closed, or the operating system restricts it. A manager dashboard can show the last saved status but cannot keep collecting phone GPS while the employee's browser is paused. Reliable locked-screen/background tracking requires a native Android/iOS app with background-location permission and an appropriate deployment; the Streamlit web app alone cannot guarantee it. The employee should sign in and start sharing once, then leave the session available during the workday; trip changes only need the **START TRIP** and **REACHED** actions.
 
 Use HTTPS for phone access. Browser location APIs are blocked on ordinary HTTP connections except localhost. Location collection begins only when the employee opts in and starts sharing.
 

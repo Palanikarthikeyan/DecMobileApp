@@ -77,6 +77,10 @@ def init_db():
           session_id TEXT,source_event_key TEXT NOT NULL,started_at TEXT NOT NULL,
           latitude REAL NOT NULL,longitude REAL NOT NULL,accuracy_m REAL NOT NULL,
           reached_visit_id TEXT)""")
+        departure_columns={row["name"] for row in d.execute("PRAGMA table_info(factory_departures)")}
+        for column,definition in {"origin_label":"TEXT NOT NULL DEFAULT 'Factory'","origin_visit_id":"TEXT"}.items():
+            if column not in departure_columns:
+                d.execute(f"ALTER TABLE factory_departures ADD COLUMN {column} {definition}")
         visit_columns={row["name"] for row in d.execute("PRAGMA table_info(customer_visits)")}
         for column,definition in {
           "arrival_source":"TEXT NOT NULL DEFAULT 'geofence'",
@@ -156,7 +160,8 @@ def get_customer_visits(employee_ids=None,since=None,until=None,reported_since=N
     if employee_ids is not None and not employee_ids:return []
     sql="""SELECT v.*,e.name AS employee_name,c.customer_name,c.latitude AS customer_latitude,
       c.longitude AS customer_longitude,c.radius_m,f.started_at AS travel_started_at,
-      f.latitude AS factory_latitude,f.longitude AS factory_longitude,f.accuracy_m AS factory_accuracy_m
+      f.latitude AS factory_latitude,f.longitude AS factory_longitude,f.accuracy_m AS factory_accuracy_m,
+      f.origin_label AS travel_start_location
       FROM customer_visits v JOIN employees e USING(employee_id) JOIN customers c USING(customer_id)
       LEFT JOIN factory_departures f ON f.journey_id=v.travel_start_id WHERE 1=1"""
     args=[]
@@ -168,6 +173,21 @@ def get_customer_visits(employee_ids=None,since=None,until=None,reported_since=N
     if reported_since:sql+=" AND v.received_at>=?";args.append(iso(reported_since))
     sql+=" ORDER BY v.reached_at DESC LIMIT ?";args.append(int(limit))
     with conn() as db:return [dict(row) for row in db.execute(sql,args).fetchall()]
+
+
+def get_trip_status():
+    """Return the latest open trip and latest customer stop for each employee."""
+    with conn() as db:
+        open_trips=db.execute("""SELECT f.*,e.name FROM factory_departures f JOIN employees e USING(employee_id)
+          WHERE f.reached_visit_id IS NULL ORDER BY f.started_at DESC""").fetchall()
+        visits=db.execute("""SELECT v.employee_id,v.reached_at,v.departed_at,c.customer_name
+          FROM customer_visits v JOIN customers c USING(customer_id)
+          ORDER BY v.reached_at DESC""").fetchall()
+    trips={}
+    for trip in open_trips:trips.setdefault(trip["employee_id"],dict(trip))
+    latest_visits={}
+    for visit in visits:latest_visits.setdefault(visit["employee_id"],dict(visit))
+    return trips,latest_visits
 
 
 def clear_reached_data():
@@ -184,8 +204,8 @@ def clear_reached_data():
     return int(deleted),len(generated),int(journeys)
 
 
-def employee_start_factory(eid):
-    """Record the employee's explicit departure time and GPS point at the factory."""
+def employee_start_trip(eid):
+    """Record a trip departure from the factory or the employee's latest customer visit."""
     t=now()
     with conn() as db:
         presence=db.execute("SELECT client_id,sharing,last_seen FROM presence WHERE employee_id=?",(eid,)).fetchone()
@@ -201,12 +221,20 @@ def employee_start_factory(eid):
         active=db.execute("SELECT started_at FROM factory_departures WHERE employee_id=? AND reached_visit_id IS NULL ORDER BY started_at DESC LIMIT 1",(eid,)).fetchone()
         if active:
             stamp=dt(active["started_at"])
-            return True,f"Factory departure is already recorded{(' at '+stamp.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')) if stamp else ''}. Press REACHED when you arrive."
+            return True,f"Trip is already in progress{(' since '+stamp.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')) if stamp else ''}. Press REACHED when you arrive."
+        origin=db.execute("SELECT visit_id,customer_id FROM customer_visits WHERE employee_id=? ORDER BY reached_at DESC LIMIT 1",(eid,)).fetchone()
+        origin_label="Factory"
+        origin_visit_id=None
+        if origin:
+            origin_visit_id=origin["visit_id"]
+            customer=db.execute("SELECT customer_name FROM customers WHERE customer_id=?",(origin["customer_id"],)).fetchone()
+            origin_label=customer["customer_name"] if customer else "Previous service location"
+            db.execute("UPDATE customer_visits SET departed_at=? WHERE visit_id=? AND departed_at IS NULL",(iso(captured),origin_visit_id))
         db.execute("""INSERT INTO factory_departures(journey_id,employee_id,session_id,source_event_key,started_at,
-          latitude,longitude,accuracy_m) VALUES(?,?,?,?,?,?,?,?)""",
+          latitude,longitude,accuracy_m,origin_label,origin_visit_id) VALUES(?,?,?,?,?,?,?,?,?,?)""",
           (str(uuid.uuid4()),eid,fix["session_id"],f"{fix['client_id']}:{fix['client_seq']}",iso(captured),
-           float(fix["latitude"]),float(fix["longitude"]),float(fix["accuracy_m"])))
-        return True,f"Factory departure saved at {captured.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}."
+           float(fix["latitude"]),float(fix["longitude"]),float(fix["accuracy_m"]),origin_label,origin_visit_id))
+        return True,f"Trip started from {origin_label} at {captured.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}. Press REACHED at the next customer."
 
 
 def employee_reached(eid,employee_name,customer_name):
@@ -561,6 +589,7 @@ def manager():
     map_team=[x for x in team if x["employee_id"] in selected]
     visits=get_customer_visits(selected,since=cutoff,until=end,limit=1000)
     draw_map(points,map_team,style,active_customers,visits)
+    open_trips,latest_visits=get_trip_status()
     st.subheader("Customer arrival report")
     with st.expander("Clear test REACHED data"):
         st.warning("This removes all customer arrival records, employee-created endpoint points, and factory departure records from every employee. GPS travel history, employee accounts, and manager-registered customer sites are kept.")
@@ -590,12 +619,15 @@ def manager():
             reached=dt(visit["reached_at"]);left=dt(visit["departed_at"])
             travel_start=dt(visit["travel_started_at"])
             travel_seconds=max(0,(reached-travel_start).total_seconds()) if reached and travel_start else None
+            service_seconds=max(0,((left or now())-reached).total_seconds()) if reached else None
             visit_rows.append({"Event":"REACHED","Employee":visit["employee_name"],"Customer":visit["customer_name"],
               "Reached at":reached.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if reached else visit["reached_at"],
-              "Factory departure time":travel_start.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if travel_start else "Not recorded",
+              "Travel start time":travel_start.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if travel_start else "Not recorded",
+              "Travel start location":visit["travel_start_location"] or "Factory",
               "Travel duration":duration(travel_seconds) if travel_seconds is not None else "Not recorded",
-              "Factory coordinates":f"{visit['factory_latitude']:.6f}, {visit['factory_longitude']:.6f}" if visit["factory_latitude"] is not None else "—",
+              "Travel start coordinates":f"{visit['factory_latitude']:.6f}, {visit['factory_longitude']:.6f}" if visit["factory_latitude"] is not None else "—",
               "Arrival source":"Employee button" if visit["arrival_source"]=="employee_button" else "GPS geofence",
+              "Service duration":duration(service_seconds) if service_seconds is not None else "Not recorded",
               "Employee coordinates":f"{visit['latitude']:.6f}, {visit['longitude']:.6f}",
               "Customer coordinates":f"{visit['customer_latitude']:.6f}, {visit['customer_longitude']:.6f}",
               "Distance at arrival (m)":round(visit["distance_m"],1),"GPS accuracy (m)":round(visit["accuracy_m"],1),
@@ -613,7 +645,22 @@ def manager():
     rows=[]
     for x in team:
         seen,loc=dt(x["last_seen"]),dt(x["location_at"])
-        rows.append({"Employee":x["name"],"Travel state":x["travel_state"],"Speed (km/h)":round(x["speed_kmh"],1),"Latest location":f"{x['latitude']:.6f}, {x['longitude']:.6f}" if x["latitude"] is not None else "—","Open map":f"https://www.google.com/maps?q={x['latitude']},{x['longitude']}" if x["latitude"] is not None else "—","Location time":loc.astimezone().strftime("%b %d %H:%M:%S") if loc else "—","Last app contact":seen.astimezone().strftime("%H:%M:%S") if seen else "—"})
+        trip=open_trips.get(x["employee_id"]);visit=latest_visits.get(x["employee_id"])
+        trip_start=dt(trip["started_at"]) if trip else None
+        reached=dt(visit["reached_at"]) if visit else None
+        if trip:
+            activity="Travelling";activity_detail=f"From {trip['origin_label']}"
+        elif visit and not visit["departed_at"]:
+            activity="At customer · service";activity_detail=visit["customer_name"]
+        else:
+            activity=x["travel_state"];activity_since=None;activity_detail=""
+        rows.append({"Employee":x["name"],"Status":x["travel_state"],"Trip / service":activity,
+          "Customer / origin":activity_detail or "—",
+          "Trip start":trip_start.astimezone().strftime("%b %d %H:%M:%S") if trip_start else "—",
+          "Travel time":duration(max(0,(now()-trip_start).total_seconds())) if trip_start else "—",
+          "Last reached":reached.astimezone().strftime("%b %d %H:%M:%S") if reached else "—",
+          "Service time":duration(max(0,((dt(visit['departed_at']) if visit and visit['departed_at'] else now())-reached).total_seconds())) if reached else "—",
+          "Speed (km/h)":round(x["speed_kmh"],1),"Latest location":f"{x['latitude']:.6f}, {x['longitude']:.6f}" if x["latitude"] is not None else "—","Open map":f"https://www.google.com/maps?q={x['latitude']},{x['longitude']}" if x["latitude"] is not None else "—","Location time":loc.astimezone().strftime("%b %d %H:%M:%S") if loc else "—","Last app contact":seen.astimezone().strftime("%H:%M:%S") if seen else "—"})
     st.dataframe(rows,use_container_width=True,hide_index=True,column_config={"Open map":st.column_config.LinkColumn("Open map")})
     st.subheader("Sharing sessions and hours");sessions=get_sessions();session_rows=[]
     for item in sessions:
@@ -695,13 +742,13 @@ else:
         tracker=components.declare_component("decmobile_location_tracker",path=str(ROOT/"components"/"location_tracker"))
         payload=tracker(employee_id=employee_id,employee_name=employee_name,ack_seq=ack_seq(employee_id,prior["client_id"] if prior else None),key=f"decmobile-tracker-{employee_id}",default=None)
         save_update(employee_id,payload)
-        st.subheader("Customer arrival")
-        st.caption("At the factory, save your departure point and time before travelling.")
-        if st.button("START FROM FACTORY",use_container_width=True,key=f"factory-start-{employee_id}"):
-            ok,message=employee_start_factory(employee_id)
+        st.subheader("Customer trips")
+        st.caption("Start sharing once for your workday. Use START TRIP at the factory and again when you leave each customer. Press REACHED when you arrive; the manager report will show the start time, travel duration, and arrival time for each trip.")
+        if st.button("START TRIP",use_container_width=True,key=f"trip-start-{employee_id}"):
+            ok,message=employee_start_trip(employee_id)
             (st.success if ok else st.error)(message)
         visit_name=st.text_input("Customer or service location name (optional)",max_chars=120,placeholder="Leave blank to label it with your name and arrival time")
-        st.caption("At the customer, press REACHED. The manager report will show arrival time and, if you started at the factory, departure time and travel duration.")
+        st.caption("At the customer, press REACHED. After the service, press START TRIP again before travelling to the next customer.")
         if st.button("REACHED",type="primary",use_container_width=True):
             ok,message=employee_reached(employee_id,employee_name,visit_name)
             (st.success if ok else st.error)(message)
