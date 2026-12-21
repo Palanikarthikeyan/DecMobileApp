@@ -72,6 +72,16 @@ def init_db():
           source_event_key TEXT NOT NULL,reached_at TEXT NOT NULL,
           latitude REAL NOT NULL,longitude REAL NOT NULL,accuracy_m REAL NOT NULL,distance_m REAL NOT NULL,
           received_at TEXT NOT NULL,departed_at TEXT)""")
+        d.execute("""CREATE TABLE IF NOT EXISTS trip_sheets(
+          sheet_id TEXT PRIMARY KEY,employee_id TEXT NOT NULL REFERENCES employees(employee_id),
+          service_date TEXT NOT NULL,created_at TEXT NOT NULL,created_by TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'assigned',UNIQUE(employee_id,service_date))""")
+        d.execute("""CREATE TABLE IF NOT EXISTS trip_sheet_stops(
+          stop_id TEXT PRIMARY KEY,sheet_id TEXT NOT NULL REFERENCES trip_sheets(sheet_id) ON DELETE CASCADE,
+          stop_order INTEGER NOT NULL,customer_id TEXT NOT NULL REFERENCES customers(customer_id),
+          status TEXT NOT NULL DEFAULT 'planned',reached_at TEXT,done_at TEXT,visit_id TEXT,
+          UNIQUE(sheet_id,stop_order))""")
+        d.execute("CREATE INDEX IF NOT EXISTS idx_trip_sheets_employee_date ON trip_sheets(employee_id,service_date DESC)")
         d.execute("""CREATE TABLE IF NOT EXISTS factory_departures(
           journey_id TEXT PRIMARY KEY,employee_id TEXT NOT NULL REFERENCES employees(employee_id),
           session_id TEXT,source_event_key TEXT NOT NULL,started_at TEXT NOT NULL,
@@ -160,10 +170,11 @@ def get_customer_visits(employee_ids=None,since=None,until=None,reported_since=N
     if employee_ids is not None and not employee_ids:return []
     sql="""SELECT v.*,e.name AS employee_name,c.customer_name,c.latitude AS customer_latitude,
       c.longitude AS customer_longitude,c.radius_m,f.started_at AS travel_started_at,
-      f.latitude AS factory_latitude,f.longitude AS factory_longitude,f.accuracy_m AS factory_accuracy_m,
+      f.latitude AS factory_latitude,f.longitude AS factory_longitude,f.accuracy_m AS factory_accuracy_m,x.done_at AS job_done_at,
       f.origin_label AS travel_start_location
       FROM customer_visits v JOIN employees e USING(employee_id) JOIN customers c USING(customer_id)
-      LEFT JOIN factory_departures f ON f.journey_id=v.travel_start_id WHERE 1=1"""
+      LEFT JOIN factory_departures f ON f.journey_id=v.travel_start_id
+      LEFT JOIN trip_sheet_stops x ON x.visit_id=v.visit_id WHERE 1=1"""
     args=[]
     if employee_ids is not None:
         sql+=f" AND v.employee_id IN ({','.join('?' for _ in employee_ids)})"
@@ -180,14 +191,38 @@ def get_trip_status():
     with conn() as db:
         open_trips=db.execute("""SELECT f.*,e.name FROM factory_departures f JOIN employees e USING(employee_id)
           WHERE f.reached_visit_id IS NULL ORDER BY f.started_at DESC""").fetchall()
-        visits=db.execute("""SELECT v.employee_id,v.reached_at,v.departed_at,c.customer_name
+        visits=db.execute("""SELECT v.employee_id,v.visit_id,v.reached_at,v.departed_at,c.customer_name,x.done_at
           FROM customer_visits v JOIN customers c USING(customer_id)
+          LEFT JOIN trip_sheet_stops x ON x.visit_id=v.visit_id
           ORDER BY v.reached_at DESC""").fetchall()
     trips={}
     for trip in open_trips:trips.setdefault(trip["employee_id"],dict(trip))
     latest_visits={}
     for visit in visits:latest_visits.setdefault(visit["employee_id"],dict(visit))
     return trips,latest_visits
+
+
+def get_employee_trip_sheet(eid):
+    today=now().astimezone().date().isoformat()
+    with conn() as db:
+        sheet=db.execute("""SELECT * FROM trip_sheets WHERE employee_id=? AND service_date=?
+          ORDER BY created_at DESC LIMIT 1""",(eid,today)).fetchone()
+        if not sheet:return None,[]
+        stops=db.execute("""SELECT s.*,c.customer_name,c.latitude,c.longitude,c.radius_m
+          FROM trip_sheet_stops s JOIN customers c USING(customer_id)
+          WHERE s.sheet_id=? ORDER BY s.stop_order""",(sheet["sheet_id"],)).fetchall()
+    return dict(sheet),[dict(stop) for stop in stops]
+
+
+def get_today_trip_sheets():
+    today=now().astimezone().date().isoformat()
+    with conn() as db:
+        rows=db.execute("""SELECT s.sheet_id,s.service_date,s.status,e.name AS employee_name,
+          x.stop_order,c.customer_name,x.status AS stop_status,x.reached_at,x.done_at
+          FROM trip_sheets s JOIN employees e USING(employee_id)
+          JOIN trip_sheet_stops x USING(sheet_id) JOIN customers c USING(customer_id)
+          WHERE s.service_date=? ORDER BY e.name,x.stop_order""",(today,)).fetchall()
+    return [dict(row) for row in rows]
 
 
 def clear_reached_data():
@@ -204,7 +239,7 @@ def clear_reached_data():
     return int(deleted),len(generated),int(journeys)
 
 
-def employee_start_trip(eid):
+def employee_start_trip(eid,origin_label=None,origin_visit_id=None):
     """Record a trip departure from the factory or the employee's latest customer visit."""
     t=now()
     with conn() as db:
@@ -222,14 +257,15 @@ def employee_start_trip(eid):
         if active:
             stamp=dt(active["started_at"])
             return True,f"Trip is already in progress{(' since '+stamp.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')) if stamp else ''}. Press REACHED when you arrive."
-        origin=db.execute("SELECT visit_id,customer_id FROM customer_visits WHERE employee_id=? ORDER BY reached_at DESC LIMIT 1",(eid,)).fetchone()
-        origin_label="Factory"
-        origin_visit_id=None
-        if origin:
-            origin_visit_id=origin["visit_id"]
-            customer=db.execute("SELECT customer_name FROM customers WHERE customer_id=?",(origin["customer_id"],)).fetchone()
-            origin_label=customer["customer_name"] if customer else "Previous service location"
-            db.execute("UPDATE customer_visits SET departed_at=? WHERE visit_id=? AND departed_at IS NULL",(iso(captured),origin_visit_id))
+        if origin_label is None:
+            origin=db.execute("SELECT visit_id,customer_id FROM customer_visits WHERE employee_id=? ORDER BY reached_at DESC LIMIT 1",(eid,)).fetchone()
+            origin_label="Factory"
+            if origin:
+                origin_visit_id=origin["visit_id"]
+                customer=db.execute("SELECT customer_name FROM customers WHERE customer_id=?",(origin["customer_id"],)).fetchone()
+                origin_label=customer["customer_name"] if customer else "Previous service location"
+        if origin_visit_id:
+            db.execute("UPDATE customer_visits SET departed_at=? WHERE visit_id=? AND employee_id=? AND departed_at IS NULL",(iso(captured),origin_visit_id,eid))
         db.execute("""INSERT INTO factory_departures(journey_id,employee_id,session_id,source_event_key,started_at,
           latitude,longitude,accuracy_m,origin_label,origin_visit_id) VALUES(?,?,?,?,?,?,?,?,?,?)""",
           (str(uuid.uuid4()),eid,fix["session_id"],f"{fix['client_id']}:{fix['client_seq']}",iso(captured),
@@ -237,7 +273,7 @@ def employee_start_trip(eid):
         return True,f"Trip started from {origin_label} at {captured.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}. Press REACHED at the next customer."
 
 
-def employee_reached(eid,employee_name,customer_name):
+def employee_reached(eid,employee_name,customer_name,trip_stop_id=None):
     """Save the employee's current location as a new customer visit endpoint."""
     t=now()
     with conn() as db:
@@ -252,21 +288,47 @@ def employee_reached(eid,employee_name,customer_name):
         if not captured or t-captured>STALE or t<captured-timedelta(seconds=10):
             return False,"The latest GPS fix is stale. Wait for a new location update and try again."
         accuracy=float(fix["accuracy_m"]); lat=float(fix["latitude"]);lon=float(fix["longitude"])
-        label=customer_name.strip()[:120] if customer_name and customer_name.strip() else f"Visit · {employee_name} · {captured.astimezone().strftime('%Y-%m-%d %H:%M')}"
-        customer_id=str(uuid.uuid4())
-        db.execute("""INSERT INTO customers(customer_id,customer_name,latitude,longitude,radius_m,is_active,created_at,updated_at)
-          VALUES(?,?,?,?,25,0,?,?)""",(customer_id,label,lat,lon,iso(t),iso(t)))
+        if trip_stop_id:
+            stop=db.execute("""SELECT x.customer_id,x.status,c.customer_name,c.latitude,c.longitude
+              FROM trip_sheet_stops x JOIN trip_sheets s USING(sheet_id) JOIN customers c USING(customer_id)
+              WHERE x.stop_id=? AND s.employee_id=?""",(trip_stop_id,eid)).fetchone()
+            if not stop or stop["status"]!="planned":
+                return False,"This trip-sheet stop is no longer waiting for REACHED. Refresh the page and try again."
+            customer_id=stop["customer_id"];label=stop["customer_name"]
+            distance_m=dist((lat,lon),(float(stop["latitude"]),float(stop["longitude"])))
+        else:
+            label=customer_name.strip()[:120] if customer_name and customer_name.strip() else f"Visit · {employee_name} · {captured.astimezone().strftime('%Y-%m-%d %H:%M')}"
+            customer_id=str(uuid.uuid4())
+            db.execute("""INSERT INTO customers(customer_id,customer_name,latitude,longitude,radius_m,is_active,created_at,updated_at)
+              VALUES(?,?,?,?,25,0,?,?)""",(customer_id,label,lat,lon,iso(t),iso(t)))
+            distance_m=0.0
         visit_id=str(uuid.uuid4())
         db.execute("""INSERT INTO customer_visits(visit_id,employee_id,customer_id,session_id,source_event_key,reached_at,
           latitude,longitude,accuracy_m,distance_m,received_at,arrival_source,confirmation_status,travel_start_id)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,'employee_button','pending',?)""",
           (visit_id,eid,customer_id,fix["session_id"],f"{fix['client_id']}:{fix['client_seq']}",iso(captured),
-           lat,lon,accuracy,0.0,iso(t),None))
+           lat,lon,accuracy,distance_m,iso(t),None))
         journey=db.execute("SELECT journey_id FROM factory_departures WHERE employee_id=? AND reached_visit_id IS NULL ORDER BY started_at DESC LIMIT 1",(eid,)).fetchone()
         if journey:
             db.execute("UPDATE customer_visits SET travel_start_id=? WHERE visit_id=?",(journey["journey_id"],visit_id))
             db.execute("UPDATE factory_departures SET reached_visit_id=? WHERE journey_id=?",(visit_id,journey["journey_id"]))
+        if trip_stop_id:
+            db.execute("UPDATE trip_sheet_stops SET status='reached',reached_at=?,visit_id=? WHERE stop_id=? AND status='planned'",(iso(captured),visit_id,trip_stop_id))
+            sheet_id=db.execute("SELECT sheet_id FROM trip_sheet_stops WHERE stop_id=?",(trip_stop_id,)).fetchone()["sheet_id"]
+            db.execute("UPDATE trip_sheets SET status='in_progress' WHERE sheet_id=?",(sheet_id,))
         return True,f"REACHED saved at {lat:.6f}, {lon:.6f}. Your manager can review this visit."
+
+
+def employee_done_job(eid,trip_stop_id):
+    t=now()
+    with conn() as db:
+        row=db.execute("""SELECT x.sheet_id,x.status FROM trip_sheet_stops x JOIN trip_sheets s USING(sheet_id)
+          WHERE x.stop_id=? AND s.employee_id=?""",(trip_stop_id,eid)).fetchone()
+        if not row or row["status"]!="reached":return False,"Press REACHED for this stop before marking the job done."
+        db.execute("UPDATE trip_sheet_stops SET status='done',done_at=? WHERE stop_id=?",(iso(t),trip_stop_id))
+        remaining=db.execute("SELECT COUNT(*) n FROM trip_sheet_stops WHERE sheet_id=? AND status!='done'",(row["sheet_id"],)).fetchone()["n"]
+        if not remaining:db.execute("UPDATE trip_sheets SET status='completed' WHERE sheet_id=?",(row["sheet_id"],))
+    return True,f"DONE JOB saved at {t.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}."
 
 
 def save_update(eid,payload):
@@ -534,6 +596,53 @@ def customer_admin():
                 st.dataframe(rows,hide_index=True)
 
 
+def trip_sheet_admin():
+    with st.expander("Assign engineer trip sheets"):
+        customers=get_customers(active_only=True)
+        if not customers:
+            st.info("Register active customer locations before assigning a trip sheet.")
+            return
+        customer_ids=[x["customer_id"] for x in customers]
+        today=now().astimezone().date()
+        stop_count=int(st.number_input("Number of customer stops",min_value=1,max_value=20,value=3,step=1,key="trip_sheet_stop_count"))
+        customer_label=lambda key:"Choose a customer…" if key is None else next((f"{x['customer_name']} · {x['latitude']:.6f}, {x['longitude']:.6f}" for x in customers if x["customer_id"]==key),key)
+        with st.form("assign_engineer_trip_sheet"):
+            employee_id=st.selectbox("Field engineer",[x[0] for x in TEAM],format_func=lambda key:next((x[1] for x in TEAM if x[0]==key),key))
+            service_date=st.date_input("Trip date",value=today)
+            stop_ids=[st.selectbox(f"Stop {index}",[None]+customer_ids,index=0,format_func=customer_label,key=f"trip-sheet-stop-{index}") for index in range(1,stop_count+1)]
+            assign=st.form_submit_button("Save trip sheet",type="primary")
+        if assign:
+            stop_ids=[customer_id for customer_id in stop_ids if customer_id]
+            if not stop_ids:
+                st.error("Choose at least one customer stop.")
+            elif len(stop_ids)!=len(set(stop_ids)):
+                st.error("Choose a different customer for each stop, or reduce the number of stops.")
+            else:
+                with conn() as db:
+                    existing=db.execute("SELECT sheet_id,status FROM trip_sheets WHERE employee_id=? AND service_date=?",(employee_id,service_date.isoformat())).fetchone()
+                    if existing and existing["status"]!="assigned":
+                        st.error("This trip sheet has already started. Its stop list is locked to preserve the engineer's job records.")
+                    else:
+                        sheet_id=existing["sheet_id"] if existing else str(uuid.uuid4());stamp=iso(now())
+                        if existing:
+                            db.execute("DELETE FROM trip_sheet_stops WHERE sheet_id=?",(sheet_id,))
+                            db.execute("UPDATE trip_sheets SET created_at=?,created_by=? WHERE sheet_id=?",(stamp,auth_user["username"],sheet_id))
+                        else:
+                            db.execute("INSERT INTO trip_sheets(sheet_id,employee_id,service_date,created_at,created_by,status) VALUES(?,?,?,?,?,'assigned')",
+                              (sheet_id,employee_id,service_date.isoformat(),stamp,auth_user["username"]))
+                        db.executemany("INSERT INTO trip_sheet_stops(stop_id,sheet_id,stop_order,customer_id) VALUES(?,?,?,?)",
+                          [(str(uuid.uuid4()),sheet_id,index,customer_id) for index,customer_id in enumerate(stop_ids,1)])
+                        st.success("Trip sheet assigned. The engineer can refresh their app to see it.")
+                        st.rerun()
+        sheets=get_today_trip_sheets()
+        if sheets:
+            st.caption("Today's assigned trip-sheet progress")
+            st.dataframe([{"Engineer":row["employee_name"],"Stop":row["stop_order"],"Customer":row["customer_name"],
+              "Status":row["stop_status"].replace("_"," ").title(),
+              "Reached at":dt(row["reached_at"]).astimezone().strftime("%H:%M:%S") if row["reached_at"] else "—",
+              "Done job at":dt(row["done_at"]).astimezone().strftime("%H:%M:%S") if row["done_at"] else "—"} for row in sheets],hide_index=True,use_container_width=True)
+
+
 def manager():
     reconcile();team=team_data()
     st.markdown('<div class="hero"><span class="eyebrow">FIELD SERVICE · LIVE TEAM VIEW</span><h2>Employee locations and travel history</h2><span class="subtle">Only consented sharing sessions create location reports. Latest status refreshes every five seconds.</span></div>',unsafe_allow_html=True)
@@ -555,6 +664,7 @@ def manager():
             TEAM=[(key,new_name.strip() if key==eid else name) for key,name in TEAM]
             st.rerun()
     customer_admin()
+    trip_sheet_admin()
     selected=st.multiselect("Employees on map and history",[x["employee_id"] for x in team],default=[x["employee_id"] for x in team],format_func=lambda k:next((x["name"] for x in team if x["employee_id"]==k),k))
     period=st.selectbox("Travel history range",["Last 24 hours","Last 7 days","Choose dates","All recorded history"])
     cutoff=None;end=now()+timedelta(seconds=1)
@@ -619,7 +729,8 @@ def manager():
             reached=dt(visit["reached_at"]);left=dt(visit["departed_at"])
             travel_start=dt(visit["travel_started_at"])
             travel_seconds=max(0,(reached-travel_start).total_seconds()) if reached and travel_start else None
-            service_seconds=max(0,((left or now())-reached).total_seconds()) if reached else None
+            service_end=dt(visit["job_done_at"]) or left or now()
+            service_seconds=max(0,(service_end-reached).total_seconds()) if reached else None
             visit_rows.append({"Event":"REACHED","Employee":visit["employee_name"],"Customer":visit["customer_name"],
               "Reached at":reached.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if reached else visit["reached_at"],
               "Travel start time":travel_start.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if travel_start else "Not recorded",
@@ -628,6 +739,8 @@ def manager():
               "Travel start coordinates":f"{visit['factory_latitude']:.6f}, {visit['factory_longitude']:.6f}" if visit["factory_latitude"] is not None else "—",
               "Arrival source":"Employee button" if visit["arrival_source"]=="employee_button" else "GPS geofence",
               "Service duration":duration(service_seconds) if service_seconds is not None else "Not recorded",
+              "Job status":"Done" if visit["job_done_at"] else ("In service" if visit["arrival_source"]=="employee_button" else "—"),
+              "Done job time":dt(visit["job_done_at"]).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if visit["job_done_at"] else "—",
               "Employee coordinates":f"{visit['latitude']:.6f}, {visit['longitude']:.6f}",
               "Customer coordinates":f"{visit['customer_latitude']:.6f}, {visit['customer_longitude']:.6f}",
               "Distance at arrival (m)":round(visit["distance_m"],1),"GPS accuracy (m)":round(visit["accuracy_m"],1),
@@ -650,6 +763,8 @@ def manager():
         reached=dt(visit["reached_at"]) if visit else None
         if trip:
             activity="Travelling";activity_detail=f"From {trip['origin_label']}"
+        elif visit and visit["done_at"]:
+            activity="Service complete";activity_detail=visit["customer_name"]
         elif visit and not visit["departed_at"]:
             activity="At customer · service";activity_detail=visit["customer_name"]
         else:
@@ -659,7 +774,7 @@ def manager():
           "Trip start":trip_start.astimezone().strftime("%b %d %H:%M:%S") if trip_start else "—",
           "Travel time":duration(max(0,(now()-trip_start).total_seconds())) if trip_start else "—",
           "Last reached":reached.astimezone().strftime("%b %d %H:%M:%S") if reached else "—",
-          "Service time":duration(max(0,((dt(visit['departed_at']) if visit and visit['departed_at'] else now())-reached).total_seconds())) if reached else "—",
+          "Service time":duration(max(0,((dt(visit['done_at']) if visit and visit['done_at'] else (dt(visit['departed_at']) if visit and visit['departed_at'] else now()))-reached).total_seconds())) if reached else "—",
           "Speed (km/h)":round(x["speed_kmh"],1),"Latest location":f"{x['latitude']:.6f}, {x['longitude']:.6f}" if x["latitude"] is not None else "—","Open map":f"https://www.google.com/maps?q={x['latitude']},{x['longitude']}" if x["latitude"] is not None else "—","Location time":loc.astimezone().strftime("%b %d %H:%M:%S") if loc else "—","Last app contact":seen.astimezone().strftime("%H:%M:%S") if seen else "—"})
     st.dataframe(rows,use_container_width=True,hide_index=True,column_config={"Open map":st.column_config.LinkColumn("Open map")})
     st.subheader("Sharing sessions and hours");sessions=get_sessions();session_rows=[]
@@ -742,16 +857,50 @@ else:
         tracker=components.declare_component("decmobile_location_tracker",path=str(ROOT/"components"/"location_tracker"))
         payload=tracker(employee_id=employee_id,employee_name=employee_name,ack_seq=ack_seq(employee_id,prior["client_id"] if prior else None),key=f"decmobile-tracker-{employee_id}",default=None)
         save_update(employee_id,payload)
-        st.subheader("Customer trips")
-        st.caption("Start sharing once for your workday. Use START TRIP at the factory and again when you leave each customer. Press REACHED when you arrive; the manager report will show the start time, travel duration, and arrival time for each trip.")
-        if st.button("START TRIP",use_container_width=True,key=f"trip-start-{employee_id}"):
-            ok,message=employee_start_trip(employee_id)
-            (st.success if ok else st.error)(message)
-        visit_name=st.text_input("Customer or service location name (optional)",max_chars=120,placeholder="Leave blank to label it with your name and arrival time")
-        st.caption("At the customer, press REACHED. After the service, press START TRIP again before travelling to the next customer.")
-        if st.button("REACHED",type="primary",use_container_width=True):
-            ok,message=employee_reached(employee_id,employee_name,visit_name)
-            (st.success if ok else st.error)(message)
+        trip_notice=st.session_state.pop("trip_notice",None)
+        if trip_notice:st.success(trip_notice)
+        st.subheader("My trip sheet")
+        sheet,stops=get_employee_trip_sheet(employee_id)
+        if not sheet:
+            st.info("No trip sheet is assigned to you for today. Ask your manager to assign one.")
+            st.caption("You can still record a customer visit below if your manager has not assigned a trip sheet.")
+            visit_name=st.text_input("Customer or service location name (optional)",max_chars=120,placeholder="Enter a customer or service location")
+            if st.button("REACHED",type="primary",use_container_width=True,key=f"unplanned-reached-{employee_id}"):
+                ok,message=employee_reached(employee_id,employee_name,visit_name)
+                (st.success if ok else st.error)(message)
+        else:
+            st.caption(f"Trip sheet for {sheet['service_date']} · {sheet['status'].replace('_',' ').title()}")
+            st.dataframe([{"Stop":stop["stop_order"],"Customer":stop["customer_name"],
+              "Status":stop["status"].replace("_"," ").title(),
+              "Reached at":dt(stop["reached_at"]).astimezone().strftime("%H:%M:%S") if stop["reached_at"] else "—",
+              "Done job at":dt(stop["done_at"]).astimezone().strftime("%H:%M:%S") if stop["done_at"] else "—"} for stop in stops],hide_index=True,use_container_width=True)
+            current_index=next((i for i,stop in enumerate(stops) if stop["status"]!="done"),None)
+            if current_index is None:
+                st.success("All assigned customer jobs are done.")
+            else:
+                stop=stops[current_index]
+                st.markdown(f"### Stop {stop['stop_order']} · {stop['customer_name']}")
+                st.caption(f"Destination: {stop['latitude']:.6f}, {stop['longitude']:.6f}")
+                nav_url=f"https://www.google.com/maps/dir/?api=1&destination={stop['latitude']:.6f}%2C{stop['longitude']:.6f}"
+                st.link_button("Navigate in Google Maps",nav_url,use_container_width=True)
+                if stop["status"]=="planned":
+                    previous=stops[current_index-1] if current_index else None
+                    origin_label=previous["customer_name"] if previous else "Factory"
+                    origin_visit_id=previous.get("visit_id") if previous else None
+                    if st.button("START TRIP",use_container_width=True,key=f"sheet-start-{stop['stop_id']}"):
+                        ok,message=employee_start_trip(employee_id,origin_label,origin_visit_id)
+                        (st.success if ok else st.error)(message)
+                    if st.button("REACHED",type="primary",use_container_width=True,key=f"sheet-reached-{stop['stop_id']}"):
+                        ok,message=employee_reached(employee_id,employee_name,stop["customer_name"],stop["stop_id"])
+                        if ok:st.session_state["trip_notice"]=message;st.rerun()
+                        else:st.error(message)
+                elif stop["status"]=="reached":
+                    reached=dt(stop["reached_at"])
+                    st.success(f"REACHED saved at {reached.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z') if reached else 'recorded time'}. Mark the service complete when finished.")
+                    if st.button("DONE JOB",type="primary",use_container_width=True,key=f"sheet-done-{stop['stop_id']}"):
+                        ok,message=employee_done_job(employee_id,stop["stop_id"])
+                        if ok:st.session_state["trip_notice"]=message;st.rerun()
+                        else:st.error(message)
         st.caption("Keep this page open for reliable updates. Browser tracking may pause if the phone locks or suspends this tab.")
     else:st.info("Location access is not requested until you check consent and press Start sharing.")
 st.divider();st.caption("Employee GPS is shared only during an active, consented session. History is stored in the local SQLite database on this server.")
