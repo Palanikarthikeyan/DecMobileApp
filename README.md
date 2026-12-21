@@ -6,6 +6,8 @@ Employees do not need customer coordinates entered in advance. They may type a c
 
 Managers can assign each engineer one dated trip sheet at a time, with registered customers arranged in visit order. Employees see today's trip sheet, customer coordinates, and a **Navigate in Google Maps** directions link. For every stop, they press **START TRIP** before leaving, **REACHED** upon arrival, and **DONE JOB** when service is complete. The report records trip start, travel duration, reached time, service duration, done-job time, coordinates, and manager confirmation. The manager can replace an unstarted sheet for that date; once the engineer starts work, the sheet is locked so its job records stay intact.
 
+Managers can permanently delete a customer with no visit or trip-sheet history from **Register and manage customer locations → Manage customers → Delete customer record**. The manager must type the customer's name to unlock deletion. A customer referenced by visit or trip-sheet history cannot be deleted; uncheck **Monitor this customer** to archive it while retaining history.
+
 Managers can clear test arrival records from the **Clear test REACHED data** section below the customer arrival report. This removes arrival records and employee-created endpoint points while preserving GPS travel history, employee accounts, and manager-registered customer sites. The manager must type the confirmation phrase before the delete button is enabled.
 
 ## Compare with the previous apps

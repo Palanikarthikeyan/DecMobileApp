@@ -543,6 +543,19 @@ def draw_map(points, team, style="Street", customers=None, arrival_points=None):
     st.caption("Route colors identify employees; marker colors show status: green moving · orange stationary · red offline · gray sharing paused.")
 
 
+def delete_customer_record(customer_id):
+    """Delete an unused customer; preserve customer references in trips and visit history."""
+    with conn() as db:
+        customer=db.execute("SELECT customer_name FROM customers WHERE customer_id=?",(customer_id,)).fetchone()
+        if not customer:return False,"Customer record was not found. Refresh the manager page."
+        visits=db.execute("SELECT COUNT(*) n FROM customer_visits WHERE customer_id=?",(customer_id,)).fetchone()["n"]
+        stops=db.execute("SELECT COUNT(*) n FROM trip_sheet_stops WHERE customer_id=?",(customer_id,)).fetchone()["n"]
+        if visits or stops:
+            return False,"This customer is used by visit or trip-sheet history and cannot be permanently deleted. Uncheck Monitor this customer to archive it."
+        db.execute("DELETE FROM customers WHERE customer_id=?",(customer_id,))
+    return True,f"Deleted customer record: {customer['customer_name']}."
+
+
 def customer_admin():
     with st.expander("Register and manage customer locations"):
         add_tab,manage_tab=st.tabs(["Add a customer","Manage customers"])
@@ -594,6 +607,13 @@ def customer_admin():
                 rows=[{"Customer":x["customer_name"],"Latitude":x["latitude"],"Longitude":x["longitude"],"Arrival radius (m)":x["radius_m"],"Monitoring":"Active" if x["is_active"] else "Paused"} for x in customers]
                 st.caption("Registered customer sites, coordinates, arrival radii, and monitoring state.")
                 st.dataframe(rows,hide_index=True)
+                with st.expander("Delete customer record"):
+                    st.warning("Deletion is permanent. Customers used in visit history or any trip sheet are protected; pause monitoring instead to keep their history.")
+                    confirm_name=st.text_input("Type the customer name to confirm",key=f"delete-customer-confirm-{customer_id}")
+                    if st.button("Delete customer permanently",type="primary",disabled=confirm_name!=customer["customer_name"],key=f"delete-customer-{customer_id}"):
+                        deleted,message=delete_customer_record(customer_id)
+                        if deleted:st.success(message);st.rerun()
+                        else:st.error(message)
 
 
 def trip_sheet_admin():
