@@ -1,0 +1,12 @@
+(() => {
+  const consent=document.getElementById('consent'),button=document.getElementById('toggle-sharing'),badge=document.getElementById('live-badge'),feedback=document.getElementById('feedback'),detail=document.getElementById('last-location');let sharing=false,timer=null,busy=false;
+  function show(message,on){feedback.textContent=message;badge.className=`badge ${on?'badge-green':'badge-gray'}`;badge.innerHTML=`<i></i>${on?'Sharing':'Not sharing'}`}
+  consent.addEventListener('change',()=>button.disabled=!consent.checked||sharing);
+  const send=data=>fetch('/api/employee/location',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+  function sample(action){if(!sharing||busy)return;busy=true;if(!navigator.geolocation){show('This browser does not support location.',true);busy=false;return}
+    navigator.geolocation.getCurrentPosition(async pos=>{try{const c=pos.coords,r=await send({action,latitude:c.latitude,longitude:c.longitude,accuracy_m:c.accuracy,consent:true}),data=await r.json();if(!r.ok)throw Error(data.error||'Could not save location.');detail.textContent=`Last location sent: ${new Date().toLocaleTimeString()} · ${c.latitude.toFixed(6)}, ${c.longitude.toFixed(6)} · accuracy ±${Math.round(c.accuracy)} m`;show('Location is sharing with your manager.',true)}catch(e){show(`Update failed: ${e.message}`,true)}finally{busy=false}},e=>{show(({1:'Allow location access in your browser settings.',2:'Phone location is unavailable. Check location services.',3:'Location request timed out. Trying again soon.'})[e.code]||'Could not read phone location.',true);busy=false},{enableHighAccuracy:true,maximumAge:0,timeout:15000})}
+  button.addEventListener('click',async()=>{if(sharing){sharing=false;clearInterval(timer);timer=null;button.textContent='Start sharing';button.disabled=!consent.checked;try{await send({action:'stop'})}catch(_){}show('Location sharing stopped.',false);return}
+    if(!consent.checked)return;if(!window.isSecureContext){show('Location requires a secure HTTPS page.',false);return}sharing=true;button.textContent='Stop sharing';button.disabled=false;show('Requesting GPS permission…',true);sample('start');timer=setInterval(()=>sample('ping'),window.DECMOBILE_CONFIG.updateMs)});
+  window.addEventListener('online',()=>{if(sharing)sample('ping')});
+  window.addEventListener('pagehide',()=>{if(sharing)navigator.sendBeacon('/api/employee/location',new Blob([JSON.stringify({action:'stop'})],{type:'application/json'}))});
+})();

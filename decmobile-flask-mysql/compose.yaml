@@ -1,0 +1,20 @@
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: decmobile
+      MYSQL_USER: decmobile
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-local-dev-change-this}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-local-root-change-this}
+    ports:
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - decmobile_mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p$${MYSQL_ROOT_PASSWORD}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+volumes:
+  decmobile_mysql:
