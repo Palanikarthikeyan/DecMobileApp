@@ -618,10 +618,12 @@ def trip_sheet_admin():
             elif len(stop_ids)!=len(set(stop_ids)):
                 st.error("Choose a different customer for each stop, or reduce the number of stops.")
             else:
+                assignment_error=None
+                assignment_saved=False
                 with conn() as db:
                     existing=db.execute("SELECT sheet_id,status FROM trip_sheets WHERE employee_id=? AND service_date=?",(employee_id,service_date.isoformat())).fetchone()
                     if existing and existing["status"]!="assigned":
-                        st.error("This trip sheet has already started. Its stop list is locked to preserve the engineer's job records.")
+                        assignment_error="This trip sheet has already started. Its stop list is locked to preserve the engineer's job records."
                     else:
                         sheet_id=existing["sheet_id"] if existing else str(uuid.uuid4());stamp=iso(now())
                         if existing:
@@ -632,8 +634,12 @@ def trip_sheet_admin():
                               (sheet_id,employee_id,service_date.isoformat(),stamp,auth_user["username"]))
                         db.executemany("INSERT INTO trip_sheet_stops(stop_id,sheet_id,stop_order,customer_id) VALUES(?,?,?,?)",
                           [(str(uuid.uuid4()),sheet_id,index,customer_id) for index,customer_id in enumerate(stop_ids,1)])
-                        st.success("Trip sheet assigned. The engineer can refresh their app to see it.")
-                        st.rerun()
+                        assignment_saved=True
+                if assignment_error:
+                    st.error(assignment_error)
+                elif assignment_saved:
+                    st.success("Trip sheet saved. The engineer can refresh their app to see it.")
+                    st.rerun()
         sheets=get_today_trip_sheets()
         if sheets:
             st.caption("Today's assigned trip-sheet progress")
