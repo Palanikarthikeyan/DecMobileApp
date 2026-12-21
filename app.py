@@ -670,6 +670,7 @@ def trip_sheet_admin():
 
 
 def manager():
+    st.button("Refresh live status now",key="refresh-live-status",help="Fetch employee status and location points again immediately.")
     reconcile();team=team_data()
     st.markdown('<div class="hero"><span class="eyebrow">FIELD SERVICE · LIVE TEAM VIEW</span><h2>Employee locations and travel history</h2><span class="subtle">Only consented sharing sessions create location reports. Latest status refreshes every five seconds.</span></div>',unsafe_allow_html=True)
     with conn() as d:
@@ -677,6 +678,7 @@ def manager():
         active_customer_count=d.execute("SELECT COUNT(*) n FROM customers WHERE is_active=1").fetchone()["n"]
         arrivals_24h=d.execute("SELECT COUNT(*) n FROM customer_visits WHERE reached_at>=?",(iso(now()-timedelta(hours=24)),)).fetchone()["n"]
     a,b,c,d,e=st.columns(5);a.metric("Employees",len(team));b.metric("Sharing now",f"{sum(x['sharing_now'] for x in team)} / {len(team)}");c.metric("Moving",sum(x["travel_state"]=="Moving" for x in team));d.metric("Customers monitored",active_customer_count);e.metric("REACHED · 24h",arrivals_24h)
+    st.caption(f"Manager data refreshed at {now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')} · automatic refresh every five seconds")
     with st.expander("Set your employee names"):
         choices=[x["employee_id"] for x in team]
         with st.form("rename_employee"):
